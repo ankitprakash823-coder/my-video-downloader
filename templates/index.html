@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#0a0a0b">
+    <meta name="description" content="A quiet, private space to save videos for offline viewing.">
+    <title>Stillframe — Video, kept beautifully</title>
+    <link rel="icon" href="{{ url_for('static', filename='favicon.svg') }}" type="image/svg+xml">
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+  </head>
+  <body>
+    <div class="ambient ambient-one" aria-hidden="true"></div>
+    <div class="ambient ambient-two" aria-hidden="true"></div>
+    <div class="grain" aria-hidden="true"></div>
+    <div class="pointer-light" aria-hidden="true"></div>
+
+    <header class="topbar">
+      <a class="wordmark" href="/" aria-label="Stillframe home">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none">
+            <path d="M5 4.75h14A1.25 1.25 0 0 1 20.25 6v12A1.25 1.25 0 0 1 19 19.25H5A1.25 1.25 0 0 1 3.75 18V6A1.25 1.25 0 0 1 5 4.75Z" stroke="currentColor" stroke-width="1.5"/>
+            <path d="m10 8.5 5 3.5-5 3.5v-7Z" fill="currentColor"/>
+          </svg>
+        </span>
+        <span>stillframe</span>
+      </a>
+      <div class="privacy-note"><span class="status-dot"></span> Private by design</div>
+    </header>
+
+    <main>
+      <section class="hero" aria-labelledby="hero-title">
+        <div class="eyebrow"><span class="eyebrow-line"></span> YOUR PERSONAL VIDEO ARCHIVE</div>
+        <h1 id="hero-title">A moment, <em>kept.</em></h1>
+        <p class="hero-copy">Save the videos you love. Beautifully simple, and yours alone.</p>
+
+        <form class="url-form" id="url-form" autocomplete="off">
+          <span class="platform-icon" id="platform-icon" aria-hidden="true"></span>
+          <label class="sr-only" for="video-url">Video URL</label>
+          <input id="video-url" name="url" type="url" placeholder="Paste a video link to begin" spellcheck="false" required>
+          <button class="paste-button" id="paste-button" type="button" aria-label="Paste from clipboard">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><rect x="6" y="5" width="9" height="11" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M8 3.5h5a1 1 0 0 1 1 1V5H7v-.5a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.4"/></svg>
+            <span>Paste</span>
+          </button>
+        </form>
+        <button class="inspect-button" id="inspect-button" type="submit" form="url-form">
+          <span>Find video</span>
+          <svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M4.5 10h10m-4-4 4 4-4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <p class="support-note">YouTube, Instagram, Pinterest, Snapchat, and more</p>
+        <p class="shortcut-note"><kbd>⌘</kbd><span>or</span><kbd>Ctrl</kbd><kbd>V</kbd> to paste · <kbd>Enter</kbd> to download</p>
+      </section>
+
+      <section class="result-region" id="result-region" aria-live="polite" aria-busy="false"></section>
+
+      <section class="recent-section" id="recent-section" hidden aria-labelledby="recent-title">
+        <div class="recent-heading">
+          <div>
+            <p class="section-kicker">YOUR LIBRARY</p>
+            <h2 id="recent-title">Recently saved</h2>
+          </div>
+          <button class="clear-history" id="clear-history" type="button">Clear history</button>
+        </div>
+        <ul class="recent-list" id="recent-list"></ul>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span>Made for the moments worth keeping.</span>
+      <span class="footer-right"><span class="status-dot"></span> Running on this device</span>
+    </footer>
+
+    <div class="toast-region" id="toast-region" aria-live="assertive" aria-atomic="true"></div>
+
+    <template id="skeleton-template">
+      <div class="skeleton-card">
+        <div class="skeleton-thumb shimmer"></div>
+        <div class="skeleton-details">
+          <div class="skeleton-line shimmer"></div>
+          <div class="skeleton-line short shimmer"></div>
+          <div class="skeleton-choices">
+            <div class="skeleton-choice shimmer"></div><div class="skeleton-choice shimmer"></div>
+            <div class="skeleton-choice shimmer"></div><div class="skeleton-choice shimmer"></div>
+          </div>
+        </div>
+      </div>
+    </template>
+  </body>
+</html>

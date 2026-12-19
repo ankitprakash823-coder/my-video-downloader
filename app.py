@@ -1,0 +1,490 @@
+"""A small, local video downloader powered by yt-dlp."""
+
+from __future__ import annotations
+
+import ipaddress
+import logging
+import secrets
+import shutil
+import tempfile
+import threading
+import time
+from pathlib import Path
+from urllib.parse import urlparse
+
+import yt_dlp
+from flask import Flask, jsonify, render_template, request, send_file
+from werkzeug.exceptions import BadRequest
+from werkzeug.utils import secure_filename
+from yt_dlp.utils import DownloadError
+
+
+class DownloadCancelled(Exception):
+    """Raised by a progress hook to stop a yt-dlp download cleanly."""
+
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+JOB_TTL_SECONDS = 60 * 60
+DOWNLOAD_SLOTS = threading.BoundedSemaphore(2)
+jobs: dict[str, dict] = {}
+jobs_lock = threading.Lock()
+
+QUALITY_PRESETS = (
+    ("2160p", 2160, "4K"),
+    ("1080p", 1080, "1080p"),
+    ("720p", 720, "720p"),
+    ("480p", 480, "480p"),
+)
+
+
+def _remove_job_directory(job: dict) -> None:
+    directory = job.get("directory")
+    if directory:
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+def _cleanup_expired_jobs() -> None:
+    now = time.time()
+    with jobs_lock:
+        expired = [
+            job_id
+            for job_id, job in jobs.items()
+            if job["status"] not in ("queued", "downloading", "processing")
+            and now - job["created_at"] > JOB_TTL_SECONDS
+        ]
+        for job_id in expired:
+            _remove_job_directory(jobs.pop(job_id))
+
+
+def _validated_url(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("Paste a video link to get started.")
+
+    url = value.strip()
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("That link doesn’t look right. Paste a complete http or https video URL.")
+    if parsed.username or parsed.password:
+        raise ValueError("Links containing a username or password aren’t supported.")
+
+    hostname = parsed.hostname.rstrip(".").lower()
+    if hostname == "localhost" or hostname.endswith((".localhost", ".local", ".internal")):
+        raise ValueError("For safety, links to this computer or a local network aren’t supported.")
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        address = None
+    if address is not None and not address.is_global:
+        raise ValueError("For safety, links to this computer or a local network aren’t supported.")
+    return url
+
+
+def _friendly_error(error: Exception) -> tuple[str, int]:
+    message = str(error).lower()
+    if any(term in message for term in ("private video", "sign in", "login required", "age-restricted")):
+        return "This video is private or restricted and can’t be accessed from this app.", 422
+    if any(term in message for term in ("unsupported url", "unsupported site", "no suitable extractor")):
+        return "This site or link isn’t supported by yt-dlp.", 422
+    if any(term in message for term in ("video unavailable", "has been removed", "not available")):
+        return "This video is unavailable. Check the link or try another video.", 422
+    if any(term in message for term in ("ffmpeg", "postprocessing")):
+        return "FFmpeg is required for this download. Install FFmpeg, then restart the app.", 503
+    if isinstance(error, DownloadError):
+        return "We couldn’t process this video. Check the link and try again.", 422
+    return "We couldn’t reach the video. Check your connection and try again.", 502
+
+
+def _format_size(byte_count: int | float | None) -> str | None:
+    if not byte_count or byte_count <= 0:
+        return None
+    size = float(byte_count)
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024 or unit == "GB":
+            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return None
+
+
+def _platform_name(info: dict) -> str:
+    name = str(info.get("extractor_key") or info.get("extractor") or "").lower()
+    if "youtube" in name:
+        return "YouTube"
+    if "instagram" in name:
+        return "Instagram"
+    if "pinterest" in name:
+        return "Pinterest"
+    if "snapchat" in name:
+        return "Snapchat"
+    return str(info.get("extractor") or "Video").removesuffix("IE") or "Video"
+
+
+def _quality_options(info: dict) -> list[dict]:
+    formats = info.get("formats") or []
+    video_formats = [
+        item
+        for item in formats
+        if item.get("vcodec") != "none" and isinstance(item.get("height"), (int, float))
+    ]
+    audio_formats = [
+        item for item in formats if item.get("acodec") != "none" and item.get("vcodec") == "none"
+    ]
+    video_formats_without_dimensions = any(item.get("vcodec") != "none" for item in formats) and not video_formats
+    options = []
+    for key, height, label in QUALITY_PRESETS:
+        matching = [item for item in video_formats if item["height"] >= height]
+        selected = max(
+            matching,
+            key=lambda item: (item.get("height") or 0, item.get("tbr") or 0),
+            default=None,
+        )
+        byte_count = None
+        if selected:
+            byte_count = selected.get("filesize") or selected.get("filesize_approx")
+            if selected.get("acodec") == "none" and audio_formats:
+                audio = max(audio_formats, key=lambda item: item.get("tbr") or 0)
+                audio_size = audio.get("filesize") or audio.get("filesize_approx")
+                if byte_count and audio_size:
+                    byte_count += audio_size
+        options.append(
+            {
+                "id": key,
+                "label": label,
+                "format": "MP4",
+                "size": _format_size(byte_count) or "Size varies",
+                "available": selected is not None or video_formats_without_dimensions,
+            }
+        )
+    options.append(
+        {
+            "id": "mp3",
+            "label": "Audio only",
+            "format": "MP3 · 192 kbps",
+            "size": "Audio",
+            "available": bool(formats),
+        }
+    )
+    return options
+
+
+def _extract_video_info(url: str) -> dict:
+    options = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True}
+    with yt_dlp.YoutubeDL(options) as extractor:
+        return extractor.extract_info(url, download=False)
+
+
+def _update_progress(job_id: str, **values: object) -> None:
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if job:
+            job.update(values)
+
+
+def _run_download(job_id: str, url: str, quality: str, fast: bool = False) -> None:
+    job = jobs[job_id]
+    directory = job["directory"]
+    output_template = str(Path(directory) / "%(title).180B [%(id)s].%(ext)s")
+    stream_totals: dict[str, tuple[int, int]] = {}
+    reported_percent = 0
+    cancel_event = job["cancel_event"]
+
+    def progress_hook(data: dict) -> None:
+        nonlocal reported_percent
+        if cancel_event.is_set():
+            raise DownloadCancelled()
+        if data.get("status") == "downloading":
+            total = data.get("total_bytes") or data.get("total_bytes_estimate")
+            downloaded = data.get("downloaded_bytes") or 0
+            stream_key = str(data.get("filename") or data.get("url") or "stream")
+            if total:
+                stream_totals[stream_key] = (downloaded, int(total))
+                total_downloaded = sum(values[0] for values in stream_totals.values())
+                total_expected = sum(values[1] for values in stream_totals.values())
+                percent = min(99, round(total_downloaded * 100 / total_expected)) if total_expected else None
+                if percent is not None:
+                    reported_percent = max(reported_percent, percent)
+                    percent = reported_percent
+            else:
+                percent = None
+                total_expected = None
+            _update_progress(
+                job_id,
+                status="downloading",
+                progress=percent,
+                downloaded_bytes=sum(values[0] for values in stream_totals.values()) if stream_totals else downloaded,
+                total_bytes=sum(values[1] for values in stream_totals.values()) if stream_totals else total,
+                speed=data.get("speed"),
+                eta=data.get("eta"),
+            )
+        elif data.get("status") == "finished":
+            _update_progress(job_id, status="downloading")
+
+    def postprocessor_hook(data: dict) -> None:
+        if cancel_event.is_set():
+            raise DownloadCancelled()
+        if data.get("status") == "started":
+            _update_progress(job_id, status="processing", progress=99)
+
+    ydl_options = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "outtmpl": output_template,
+        "progress_hooks": [progress_hook],
+        "postprocessor_hooks": [postprocessor_hook],
+        "continuedl": True,
+        "overwrites": True,
+    }
+    if fast:
+        ydl_options.update(
+            {
+                "format": "bestvideo[height<=480]+bestaudio/best[height<=480]",
+                "concurrent_fragment_downloads": 4,
+                "merge_output_format": "mp4",
+            }
+        )
+    elif quality == "mp3":
+        ydl_options.update(
+            {
+                "format": "bestaudio/best",
+                "postprocessors": [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "mp3",
+                        "preferredquality": "192",
+                    }
+                ],
+            }
+        )
+    else:
+        max_height = int(quality.removesuffix("p"))
+        ydl_options["format"] = (
+            f"bestvideo[height<={max_height}]+bestaudio/"
+            f"best[height<={max_height}]"
+        )
+        ydl_options["merge_output_format"] = "mp4"
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_options) as downloader:
+            downloader.download([url])
+        if cancel_event.is_set():
+            raise DownloadCancelled()
+        files = [path for path in Path(directory).iterdir() if path.is_file()]
+        if not files:
+            raise DownloadError("yt-dlp did not produce an output file")
+        output_file = max(files, key=lambda path: path.stat().st_mtime)
+        _update_progress(
+            job_id,
+            status="completed",
+            progress=100,
+            filepath=str(output_file),
+            filename=output_file.name,
+            error=None,
+        )
+    except DownloadCancelled:
+        _remove_job_directory(job)
+        _update_progress(
+            job_id,
+            status="cancelled",
+            progress=0,
+            filepath=None,
+            filename=None,
+            error=None,
+        )
+    except Exception as error:
+        if cancel_event.is_set():
+            _remove_job_directory(job)
+            _update_progress(
+                job_id,
+                status="cancelled",
+                progress=0,
+                filepath=None,
+                filename=None,
+                error=None,
+            )
+        else:
+            message, _ = _friendly_error(error)
+            if isinstance(error, DownloadError):
+                app.logger.info("Download job %s failed: %s", job_id, error)
+            else:
+                app.logger.exception("Download job %s failed", job_id)
+            _update_progress(job_id, status="error", error=message)
+    finally:
+        DOWNLOAD_SLOTS.release()
+
+
+@app.get("/")
+def home():
+    _cleanup_expired_jobs()
+    return render_template("index.html")
+
+
+@app.post("/api/info")
+def video_info():
+    _cleanup_expired_jobs()
+    if not request.is_json:
+        return jsonify(error="Send the video link as JSON."), 400
+    try:
+        payload = request.get_json()
+    except BadRequest:
+        return jsonify(error="The request wasn’t valid JSON."), 400
+    try:
+        url = _validated_url(payload.get("url") if isinstance(payload, dict) else None)
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+
+    try:
+        info = _extract_video_info(url)
+    except Exception as error:
+        message, status = _friendly_error(error)
+        if isinstance(error, DownloadError):
+            app.logger.info("Video info could not be fetched: %s", error)
+        else:
+            app.logger.exception("Video info lookup failed")
+        return jsonify(error=message), status
+
+    return jsonify(
+        {
+            "title": info.get("title") or "Untitled video",
+            "uploader": info.get("uploader") or info.get("channel") or info.get("creator") or "Unknown creator",
+            "duration": info.get("duration"),
+            "thumbnail": info.get("thumbnail"),
+            "platform": _platform_name(info),
+            "options": _quality_options(info),
+        }
+    )
+
+
+@app.post("/api/download")
+def start_download():
+    _cleanup_expired_jobs()
+    if not request.is_json:
+        return jsonify(error="Send the video link and quality as JSON."), 400
+    try:
+        payload = request.get_json()
+    except BadRequest:
+        return jsonify(error="The request wasn’t valid JSON."), 400
+    if not isinstance(payload, dict):
+        return jsonify(error="Choose a video quality before downloading."), 400
+    try:
+        url = _validated_url(payload.get("url"))
+    except ValueError as error:
+        return jsonify(error=str(error)), 400
+
+    quality = payload.get("quality")
+    if quality not in {preset[0] for preset in QUALITY_PRESETS} | {"mp3"}:
+        return jsonify(error="Choose one of the available quality options."), 400
+    fast = payload.get("fast") is True
+    if fast and quality == "mp3":
+        return jsonify(error="Fast download is available for MP4 video only."), 400
+    if not shutil.which("ffmpeg"):
+        return jsonify(error="FFmpeg is required. Install it, then restart the app."), 503
+    if not DOWNLOAD_SLOTS.acquire(blocking=False):
+        return jsonify(error="Two downloads are already in progress. Try again in a moment."), 429
+
+    job_id = secrets.token_urlsafe(18)
+    try:
+        directory = tempfile.mkdtemp(prefix="stillframe-download-")
+    except OSError:
+        DOWNLOAD_SLOTS.release()
+        app.logger.exception("Could not create temporary download folder")
+        return jsonify(error="The download couldn’t be prepared. Check available disk space and try again."), 500
+    job = {
+        "status": "queued",
+        "progress": 0,
+        "created_at": time.time(),
+        "directory": directory,
+        "cancel_event": threading.Event(),
+        "filepath": None,
+        "filename": None,
+        "error": None,
+    }
+    with jobs_lock:
+        jobs[job_id] = job
+    try:
+        thread = threading.Thread(
+            target=_run_download,
+            args=(job_id, url, quality, fast),
+            name=f"download-{job_id[:8]}",
+            daemon=True,
+        )
+        thread.start()
+    except RuntimeError:
+        DOWNLOAD_SLOTS.release()
+        with jobs_lock:
+            jobs.pop(job_id, None)
+        _remove_job_directory(job)
+        app.logger.exception("Could not start download worker")
+        return jsonify(error="The download couldn’t be started. Please try again."), 500
+    return jsonify(id=job_id), 202
+
+
+@app.post("/api/download/<job_id>/cancel")
+def cancel_download(job_id: str):
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            return jsonify(error="This download has expired. Start it again to continue."), 404
+        if job["status"] not in ("queued", "downloading", "processing", "cancelling"):
+            return jsonify(error="This download is no longer active."), 409
+        job["cancel_event"].set()
+        job["status"] = "cancelling"
+    return jsonify(status="cancelling"), 202
+
+
+@app.get("/api/download/<job_id>")
+def download_status(job_id: str):
+    _cleanup_expired_jobs()
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            return jsonify(error="This download has expired. Start it again to continue."), 404
+        return jsonify(
+            status=job["status"],
+            progress=job["progress"],
+            downloaded_bytes=job.get("downloaded_bytes"),
+            total_bytes=job.get("total_bytes"),
+            speed=job.get("speed"),
+            eta=job.get("eta"),
+            filename=job.get("filename"),
+            error=job.get("error"),
+        )
+
+
+@app.get("/api/download/<job_id>/file")
+def download_file(job_id: str):
+    _cleanup_expired_jobs()
+    with jobs_lock:
+        job = jobs.get(job_id)
+        if not job:
+            return jsonify(error="This download has expired. Start it again to continue."), 404
+        if job["status"] != "completed" or not job.get("filepath"):
+            return jsonify(error="This file isn’t ready yet."), 409
+        filepath = Path(job["filepath"])
+        if not filepath.is_file():
+            return jsonify(error="The temporary file is no longer available. Start the download again."), 404
+        filename = secure_filename(job.get("filename") or filepath.name) or "video"
+
+    response = send_file(filepath, as_attachment=True, download_name=filename, conditional=False)
+    file_iterator = response.response
+
+    def cleanup_stream():
+        try:
+            yield from file_iterator
+        finally:
+            try:
+                close = getattr(file_iterator, "close", None)
+                if close:
+                    close()
+            finally:
+                _remove_job_directory(job)
+
+    response.response = cleanup_stream()
+    response.call_on_close(lambda: _remove_job_directory(job))
+    return response
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)

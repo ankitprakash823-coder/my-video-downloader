@@ -1,0 +1,321 @@
+import shutil
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from yt_dlp.utils import DownloadError
+
+import app
+
+
+class StillframeApiTests(unittest.TestCase):
+    def setUp(self):
+        app.app.config.update(TESTING=True)
+        self.client = app.app.test_client()
+
+    def test_homepage_renders(self):
+        response = self.client.get("/")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b"A moment", response.data)
+
+    def test_info_requires_a_complete_public_web_url(self):
+        missing = self.client.post("/api/info", json={})
+        local = self.client.post("/api/info", json={"url": "http://127.0.0.1/video"})
+        self.assertEqual(missing.status_code, 400)
+        self.assertEqual(local.status_code, 400)
+        self.assertIn("Paste a video link", missing.get_json()["error"])
+        self.assertIn("local network", local.get_json()["error"])
+
+    @patch("app._extract_video_info")
+    def test_info_returns_platform_and_quality_choices(self, extract_info):
+        extract_info.return_value = {
+            "title": "A test film",
+            "uploader": "Test Studio",
+            "duration": 12,
+            "thumbnail": "https://example.com/cover.jpg",
+            "extractor_key": "Youtube",
+            "formats": [
+                {"height": 720, "vcodec": "avc1", "acodec": "none", "tbr": 1500, "filesize": 1000},
+                {"height": 480, "vcodec": "avc1", "acodec": "mp4a", "tbr": 900, "filesize": 700},
+                {"vcodec": "none", "acodec": "mp4a", "tbr": 128, "filesize": 100},
+            ],
+        }
+
+        response = self.client.post("/api/info", json={"url": "https://youtu.be/example"})
+        data = response.get_json()
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(data["platform"], "YouTube")
+        self.assertEqual(data["title"], "A test film")
+        qualities = {option["id"]: option for option in data["options"]}
+        self.assertFalse(qualities["2160p"]["available"])
+        self.assertTrue(qualities["720p"]["available"])
+        self.assertTrue(qualities["480p"]["available"])
+        self.assertEqual(qualities["mp3"]["format"], "MP3 · 192 kbps")
+
+    @patch("app._extract_video_info", side_effect=DownloadError("Unsupported URL"))
+    def test_unsupported_site_has_a_friendly_error(self, _extract_info):
+        response = self.client.post("/api/info", json={"url": "https://example.org/video"})
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("isn’t supported", response.get_json()["error"])
+
+    def test_cancel_endpoint_signals_an_active_job(self):
+        job_id = "cancel-test"
+        cancel_event = threading.Event()
+        with app.jobs_lock:
+            app.jobs[job_id] = {"status": "downloading", "cancel_event": cancel_event}
+        try:
+            response = self.client.post(f"/api/download/{job_id}/cancel")
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(response.get_json()["status"], "cancelling")
+            self.assertTrue(cancel_event.is_set())
+        finally:
+            with app.jobs_lock:
+                app.jobs.pop(job_id, None)
+
+    def test_cancelled_worker_stops_and_removes_partial_files(self):
+        job_id = "cancel-worker-test"
+        directory = tempfile.mkdtemp(prefix="stillframe-cancel-test-")
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with app.jobs_lock:
+            app.jobs[job_id] = {
+                "status": "cancelling",
+                "directory": directory,
+                "cancel_event": cancel_event,
+            }
+
+        class FakeDownloader:
+            def __init__(self, options):
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def download(self, _urls):
+                self.options["progress_hooks"][0]({"status": "downloading"})
+
+        try:
+            with patch("app.yt_dlp.YoutubeDL", FakeDownloader), patch("app.DOWNLOAD_SLOTS.release"):
+                app._run_download(job_id, "https://example.org/video", "480p")
+
+            with app.jobs_lock:
+                self.assertEqual(app.jobs[job_id]["status"], "cancelled")
+            self.assertFalse(Path(directory).exists())
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+            with app.jobs_lock:
+                app.jobs.pop(job_id, None)
+
+    def test_fast_download_caps_resolution_and_enables_parallel_fragments(self):
+        job_id = "fast-download-test"
+        directory = tempfile.mkdtemp(prefix="stillframe-fast-test-")
+        options_seen = {}
+        with app.jobs_lock:
+            app.jobs[job_id] = {
+                "status": "queued",
+                "directory": directory,
+                "cancel_event": threading.Event(),
+            }
+
+        class FakeDownloader:
+            def __init__(self, options):
+                options_seen.update(options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def download(self, _urls):
+                (Path(directory) / "fast.mp4").write_bytes(b"video")
+
+        try:
+            with patch("app.yt_dlp.YoutubeDL", FakeDownloader), patch("app.DOWNLOAD_SLOTS.release"):
+                app._run_download(job_id, "https://example.org/video", "2160p", fast=True)
+
+            self.assertEqual(
+                options_seen["format"],
+                "bestvideo[height<=480]+bestaudio/best[height<=480]",
+            )
+            self.assertEqual(options_seen["concurrent_fragment_downloads"], 4)
+            with app.jobs_lock:
+                self.assertEqual(app.jobs[job_id]["status"], "completed")
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+            with app.jobs_lock:
+                app.jobs.pop(job_id, None)
+
+    def test_mp3_download_extracts_audio(self):
+        job_id = "mp3-download-test"
+        directory = tempfile.mkdtemp(prefix="stillframe-mp3-test-")
+        options_seen = {}
+        with app.jobs_lock:
+            app.jobs[job_id] = {
+                "status": "queued",
+                "directory": directory,
+                "cancel_event": threading.Event(),
+            }
+
+        class FakeDownloader:
+            def __init__(self, options):
+                options_seen.update(options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def download(self, _urls):
+                (Path(directory) / "song.mp3").write_bytes(b"audio")
+
+        try:
+            with patch("app.yt_dlp.YoutubeDL", FakeDownloader), patch("app.DOWNLOAD_SLOTS.release"):
+                app._run_download(job_id, "https://example.org/video", "mp3")
+
+            self.assertEqual(options_seen["format"], "bestaudio/best")
+            self.assertEqual(
+                options_seen["postprocessors"],
+                [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": "192"}],
+            )
+            with app.jobs_lock:
+                self.assertEqual(app.jobs[job_id]["status"], "completed")
+                self.assertEqual(app.jobs[job_id]["filename"], "song.mp3")
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+            with app.jobs_lock:
+                app.jobs.pop(job_id, None)
+
+    def test_fast_download_rejects_mp3(self):
+        response = self.client.post(
+            "/api/download",
+            json={"url": "https://youtu.be/example", "quality": "mp3", "fast": True},
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("MP4 video only", response.get_json()["error"])
+
+    def test_progress_does_not_drop_when_a_second_stream_starts(self):
+        job_id = "monotonic-progress-test"
+        directory = tempfile.mkdtemp(prefix="stillframe-progress-test-")
+        progress_values = []
+        with app.jobs_lock:
+            app.jobs[job_id] = {
+                "status": "queued",
+                "directory": directory,
+                "cancel_event": threading.Event(),
+            }
+
+        class FakeDownloader:
+            def __init__(self, options):
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def download(self, _urls):
+                hook = self.options["progress_hooks"][0]
+                hook({"status": "downloading", "filename": "video", "downloaded_bytes": 100, "total_bytes": 100})
+                hook({"status": "finished", "filename": "video"})
+                hook({"status": "downloading", "filename": "audio", "downloaded_bytes": 0, "total_bytes": 100})
+                hook({"status": "downloading", "filename": "audio", "downloaded_bytes": 100, "total_bytes": 100})
+                (Path(directory) / "combined.mp4").write_bytes(b"video")
+
+        update_progress = app._update_progress
+
+        def record_progress(current_job_id, **values):
+            if values.get("status") == "downloading" and values.get("progress") is not None:
+                progress_values.append(values["progress"])
+            update_progress(current_job_id, **values)
+
+        try:
+            with (
+                patch("app.yt_dlp.YoutubeDL", FakeDownloader),
+                patch("app._update_progress", side_effect=record_progress),
+                patch("app.DOWNLOAD_SLOTS.release"),
+            ):
+                app._run_download(job_id, "https://example.org/video", "480p")
+
+            self.assertGreaterEqual(len(progress_values), 3)
+            self.assertEqual(progress_values, sorted(progress_values))
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+            with app.jobs_lock:
+                app.jobs.pop(job_id, None)
+
+    def test_cancellation_wins_if_ytdlp_fails_before_reporting_progress(self):
+        job_id = "cancel-before-progress-test"
+        directory = tempfile.mkdtemp(prefix="stillframe-cancel-test-")
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with app.jobs_lock:
+            app.jobs[job_id] = {
+                "status": "cancelling",
+                "directory": directory,
+                "cancel_event": cancel_event,
+            }
+
+        class FakeDownloader:
+            def __init__(self, _options):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def download(self, _urls):
+                raise DownloadError("Requested format is not available")
+
+        try:
+            with patch("app.yt_dlp.YoutubeDL", FakeDownloader), patch("app.DOWNLOAD_SLOTS.release"):
+                app._run_download(job_id, "https://example.org/video", "480p")
+
+            with app.jobs_lock:
+                self.assertEqual(app.jobs[job_id]["status"], "cancelled")
+            self.assertFalse(Path(directory).exists())
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+            with app.jobs_lock:
+                app.jobs.pop(job_id, None)
+
+    def test_completed_file_is_removed_when_response_closes(self):
+        job_id = "download-cleanup-test"
+        directory = tempfile.mkdtemp(prefix="stillframe-file-test-")
+        filepath = Path(directory) / "finished.mp4"
+        filepath.write_bytes(b"video")
+        with app.jobs_lock:
+            app.jobs[job_id] = {
+                "status": "completed",
+                "created_at": time.time(),
+                "directory": directory,
+                "filepath": str(filepath),
+                "filename": filepath.name,
+            }
+
+        try:
+            with patch("app._remove_job_directory", wraps=app._remove_job_directory) as cleanup:
+                response = self.client.get(f"/api/download/{job_id}/file")
+                self.assertEqual(response.status_code, 200)
+                response.close()
+                cleanup.assert_called_once()
+            self.assertFalse(Path(directory).exists())
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+            with app.jobs_lock:
+                app.jobs.pop(job_id, None)
+
+
+if __name__ == "__main__":
+    unittest.main()
