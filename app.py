@@ -30,7 +30,7 @@ app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 JOB_TTL_SECONDS = 60 * 60
-DOWNLOAD_SLOTS = threading.BoundedSemaphore(2)
+DOWNLOAD_SLOTS = threading.BoundedSemaphore(1)
 jobs: dict[str, dict] = {}
 jobs_lock = threading.Lock()
 
@@ -128,12 +128,17 @@ def _quality_options(info: dict) -> list[dict]:
     video_formats = [
         item
         for item in formats
-        if item.get("vcodec") != "none" and isinstance(item.get("height"), (int, float))
+        if item.get("vcodec") not in (None, "none")
+        and isinstance(item.get("height"), (int, float))
     ]
     audio_formats = [
-        item for item in formats if item.get("acodec") != "none" and item.get("vcodec") == "none"
+        item
+        for item in formats
+        if item.get("acodec") not in (None, "none") and item.get("vcodec") == "none"
     ]
-    video_formats_without_dimensions = any(item.get("vcodec") != "none" for item in formats) and not video_formats
+    has_video = any(item.get("vcodec") not in (None, "none") for item in formats)
+    has_audio = any(item.get("acodec") not in (None, "none") for item in formats)
+    video_formats_without_dimensions = has_video and not video_formats
     options = []
     for key, height, label in QUALITY_PRESETS:
         matching = [item for item in video_formats if item["height"] >= height]
@@ -165,7 +170,7 @@ def _quality_options(info: dict) -> list[dict]:
             "label": "Audio only",
             "format": "MP3 · 192 kbps",
             "size": "Audio",
-            "available": bool(formats),
+            "available": has_audio,
         }
     )
     return options
@@ -183,6 +188,13 @@ def _add_cookiefile_option(options: dict) -> None:
         options["cookiefile"] = writable_path
 
 
+def _add_youtube_js_runtime_options(options: dict) -> None:
+    node_path = shutil.which("node")
+    if node_path:
+        options["js_runtimes"] = {"node": {"path": node_path}}
+        options["remote_components"] = ["ejs:github"]
+
+
 def _get_ffmpeg_path() -> str:
     return shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -194,8 +206,8 @@ def _extract_video_info(url: str) -> dict:
         "noplaylist": True,
         "skip_download": True,
         "ignore_no_formats_error": True,
-        "extractor_args": {"youtube": {"player_client": ["android", "ios", "tv_embedded"]}},
     }
+    _add_youtube_js_runtime_options(options)
     _add_cookiefile_option(options)
     with yt_dlp.YoutubeDL(options) as extractor:
         return extractor.extract_info(url, download=False)
@@ -270,8 +282,10 @@ def _run_download(
         "continuedl": True,
         "overwrites": True,
         "ffmpeg_location": ffmpeg_path,
-        "extractor_args": {"youtube": {"player_client": ["android", "ios", "tv_embedded"]}},
+        "buffersize": 1024 * 64,
+        "http_chunk_size": 1048576,
     }
+    _add_youtube_js_runtime_options(ydl_options)
     _add_cookiefile_option(ydl_options)
     if fast:
         ydl_options.update(

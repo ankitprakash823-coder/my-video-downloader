@@ -1,5 +1,5 @@
 Flask>=3.1,<4
-yt-dlp>=2025.11.12
+yt-dlp
 gunicorn
 imageio-ffmpeg
     

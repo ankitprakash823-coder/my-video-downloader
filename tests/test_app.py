@@ -56,6 +56,34 @@ class StillframeApiTests(unittest.TestCase):
         self.assertTrue(qualities["480p"]["available"])
         self.assertEqual(qualities["mp3"]["format"], "MP3 · 192 kbps")
 
+    def test_quality_options_supports_combined_audio_video_formats(self):
+        qualities = {
+            option["id"]: option
+            for option in app._quality_options(
+                {
+                    "formats": [
+                        {"height": 720, "vcodec": "avc1", "acodec": "mp4a"},
+                    ]
+                }
+            )
+        }
+
+        self.assertFalse(qualities["1080p"]["available"])
+        self.assertTrue(qualities["720p"]["available"])
+        self.assertTrue(qualities["480p"]["available"])
+        self.assertTrue(qualities["mp3"]["available"])
+
+    def test_quality_options_does_not_treat_storyboards_as_audio_or_video(self):
+        qualities = {
+            option["id"]: option
+            for option in app._quality_options(
+                {"formats": [{"vcodec": "none", "acodec": "none"}]}
+            )
+        }
+
+        self.assertFalse(qualities["720p"]["available"])
+        self.assertFalse(qualities["mp3"]["available"])
+
     def test_info_uses_render_cookie_file_when_available(self):
         options_seen = {}
 
@@ -75,6 +103,7 @@ class StillframeApiTests(unittest.TestCase):
         with (
             patch("app.os.path.exists", side_effect=lambda path: path == "/etc/secrets/cookies.txt"),
             patch("app.shutil.copyfile") as copyfile,
+            patch("app.shutil.which", return_value="/usr/bin/node"),
             patch("app.yt_dlp.YoutubeDL", FakeExtractor),
         ):
             app._extract_video_info("https://youtu.be/example")
@@ -82,10 +111,8 @@ class StillframeApiTests(unittest.TestCase):
         copyfile.assert_called_once_with("/etc/secrets/cookies.txt", "/tmp/cookies.txt")
         self.assertEqual(options_seen["cookiefile"], "/tmp/cookies.txt")
         self.assertTrue(options_seen["ignore_no_formats_error"])
-        self.assertEqual(
-            options_seen["extractor_args"],
-            {"youtube": {"player_client": ["android", "ios", "tv_embedded"]}},
-        )
+        self.assertEqual(options_seen["js_runtimes"], {"node": {"path": "/usr/bin/node"}})
+        self.assertEqual(options_seen["remote_components"], ["ejs:github"])
 
     def test_info_refreshes_stale_render_cookie_copy(self):
         options_seen = {}
@@ -132,11 +159,14 @@ class StillframeApiTests(unittest.TestCase):
 
         with (
             patch("app.os.path.exists", return_value=False),
+            patch("app.shutil.which", return_value=None),
             patch("app.yt_dlp.YoutubeDL", FakeExtractor),
         ):
             app._extract_video_info("https://youtu.be/example")
 
         self.assertNotIn("cookiefile", options_seen)
+        self.assertNotIn("js_runtimes", options_seen)
+        self.assertNotIn("remote_components", options_seen)
 
     def test_get_ffmpeg_path_prefers_system_ffmpeg(self):
         with (
@@ -239,6 +269,7 @@ class StillframeApiTests(unittest.TestCase):
             with (
                 patch("app.os.path.exists", side_effect=lambda path: path == "/etc/secrets/cookies.txt"),
                 patch("app.shutil.copyfile"),
+                patch("app.shutil.which", return_value="/usr/bin/node"),
                 patch("app.yt_dlp.YoutubeDL", FakeDownloader),
                 patch("app.DOWNLOAD_SLOTS.release"),
             ):
@@ -256,10 +287,10 @@ class StillframeApiTests(unittest.TestCase):
                 options_seen["format"],
                 "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
             )
-            self.assertEqual(
-                options_seen["extractor_args"],
-                {"youtube": {"player_client": ["android", "ios", "tv_embedded"]}},
-            )
+            self.assertEqual(options_seen["js_runtimes"], {"node": {"path": "/usr/bin/node"}})
+            self.assertEqual(options_seen["remote_components"], ["ejs:github"])
+            self.assertEqual(options_seen["buffersize"], 1024 * 64)
+            self.assertEqual(options_seen["http_chunk_size"], 1048576)
             self.assertEqual(options_seen["concurrent_fragment_downloads"], 4)
             with app.jobs_lock:
                 self.assertEqual(app.jobs[job_id]["status"], "completed")
