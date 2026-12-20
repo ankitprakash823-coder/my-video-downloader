@@ -38,6 +38,36 @@ class StillframeApiTests(unittest.TestCase):
         self.assertIn("Paste a video link", missing.get_json()["error"])
         self.assertIn("local network", local.get_json()["error"])
 
+    def test_download_errors_explain_common_causes_and_next_steps(self):
+        cases = (
+            (
+                DownloadError("Requested format is not available"),
+                "doesn’t offer the selected quality",
+                422,
+            ),
+            (
+                DownloadError("HTTP Error 429: Too Many Requests"),
+                "Wait a few minutes",
+                429,
+            ),
+            (
+                TimeoutError("Connection timed out"),
+                "took too long to respond",
+                504,
+            ),
+            (
+                RuntimeError("FFmpeg postprocessing failed"),
+                "couldn’t convert or combine",
+                503,
+            ),
+        )
+
+        for error, expected_message, expected_status in cases:
+            with self.subTest(error=error):
+                message, status = app._friendly_error(error)
+                self.assertIn(expected_message, message)
+                self.assertEqual(status, expected_status)
+
     @patch("app._extract_video_info")
     def test_info_returns_platform_and_quality_choices(self, extract_info):
         extract_info.return_value = {
@@ -322,7 +352,7 @@ class StillframeApiTests(unittest.TestCase):
             self.assertEqual(options_seen["ffmpeg_location"], "test-ffmpeg")
             self.assertEqual(
                 options_seen["format"],
-                "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+                "best[height<=480][ext=mp4]/bestvideo[height<=480]+bestaudio/best[height<=480]/best",
             )
             self.assertEqual(options_seen["js_runtimes"], {"node": {"path": "/usr/bin/node"}})
             self.assertEqual(options_seen["remote_components"], ["ejs:github"])
@@ -445,8 +475,9 @@ class StillframeApiTests(unittest.TestCase):
             self.assertEqual(progress_values, sorted(progress_values))
             self.assertEqual(
                 options_seen["format"],
-                "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+                "best[height=480][ext=mp4]/bestvideo[height<=480]+bestaudio/best[height<=480]/best",
             )
+            self.assertEqual(options_seen["concurrent_fragment_downloads"], 4)
         finally:
             shutil.rmtree(directory, ignore_errors=True)
             with app.jobs_lock:

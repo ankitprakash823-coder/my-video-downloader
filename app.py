@@ -97,16 +97,42 @@ def _validated_url(value: object) -> str:
 def _friendly_error(error: Exception) -> tuple[str, int]:
     message = str(error).lower()
     if any(term in message for term in ("private video", "sign in", "login required", "age-restricted")):
-        return "This video is private or restricted and can’t be accessed from this app.", 422
+        return (
+            "This video is private or restricted. Check that it’s public and try another video if needed.",
+            422,
+        )
+    if any(
+        term in message
+        for term in (
+            "requested format is not available",
+            "no video formats found",
+            "no formats found",
+        )
+    ):
+        return (
+            "This video doesn’t offer the selected quality. Try another available quality or a different video.",
+            422,
+        )
     if any(term in message for term in ("unsupported url", "unsupported site", "no suitable extractor")):
-        return "This site or link isn’t supported by yt-dlp.", 422
+        return "This video site or link isn’t supported. Check the URL or try a supported video site.", 422
+    if any(term in message for term in ("http error 429", "too many requests", "rate limit")):
+        return "The video site is temporarily limiting requests. Wait a few minutes, then try again.", 429
+    if any(term in message for term in ("not available in your country", "geo restricted", "geographic restriction")):
+        return "This video is restricted in the server’s region and can’t be downloaded from here.", 422
+    if any(term in message for term in ("timed out", "timeout", "temporary failure in name resolution")):
+        return "The video site took too long to respond. Check your connection and try again shortly.", 504
+    if any(term in message for term in ("http error 403", "forbidden")):
+        return "The video site blocked this request. Check that the video is public and try again later.", 422
     if any(term in message for term in ("video unavailable", "has been removed", "not available")):
-        return "This video is unavailable. Check the link or try another video.", 422
+        return "This video is unavailable or has been removed. Check the link or try another video.", 422
     if any(term in message for term in ("ffmpeg", "postprocessing")):
-        return "FFmpeg is required for this download. Install FFmpeg, then restart the app.", 503
+        return "The video was downloaded, but FFmpeg couldn’t convert or combine it. Try another format or contact support.", 503
     if isinstance(error, DownloadError):
-        return "We couldn’t process this video. Check the link and try again.", 422
-    return "We couldn’t reach the video. Check your connection and try again.", 502
+        return (
+            "The download failed. Check that the video opens and is public, then retry or choose another quality.",
+            422,
+        )
+    return "The app couldn’t reach the video site. Check your connection and try again shortly.", 502
 
 
 def _format_size(byte_count: int | float | None) -> str | None:
@@ -327,14 +353,17 @@ def _run_download(
         "ffmpeg_location": ffmpeg_path,
         "buffersize": 1024 * 64,
         "http_chunk_size": 1048576,
+        "concurrent_fragment_downloads": 4,
     }
     _add_youtube_js_runtime_options(ydl_options)
     _add_cookiefile_option(ydl_options)
     if fast:
         ydl_options.update(
             {
-                "format": "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
-                "concurrent_fragment_downloads": 4,
+                "format": (
+                    "best[height<=480][ext=mp4]/"
+                    "bestvideo[height<=480]+bestaudio/best[height<=480]/best"
+                ),
                 "merge_output_format": "mp4",
             }
         )
@@ -354,6 +383,7 @@ def _run_download(
     else:
         max_height = int(quality.removesuffix("p"))
         ydl_options["format"] = (
+            f"best[height={max_height}][ext=mp4]/"
             f"bestvideo[height<={max_height}]+bestaudio/"
             f"best[height<={max_height}]/best"
         )
