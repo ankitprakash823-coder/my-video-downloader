@@ -76,15 +76,37 @@ function showToast(message, kind = "error") {
   }, 4200);
 }
 
+async function responseJson(response) {
+  try {
+    return await response.json();
+  } catch {
+    const message = response.ok
+      ? "The server returned an invalid response. Please try again."
+      : "The server couldn’t complete the request. Please try again.";
+    throw new Error(message);
+  }
+}
+
 async function postJson(path, data) {
   const response = await fetch(path, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(data),
   });
-  const result = await response.json();
+  const result = await responseJson(response);
   if (!response.ok) throw new Error(result.error || "Something went wrong. Please try again.");
   return result;
+}
+
+async function waitForVideoInfo(id) {
+  while (true) {
+    const response = await fetch(`/api/info/${encodeURIComponent(id)}`);
+    const result = await responseJson(response);
+    if (!response.ok) throw new Error(result.error || "The video lookup could not be completed.");
+    if (result.status === "completed") return result.info;
+    if (result.status === "error") throw new Error(result.error || "The video lookup could not be completed.");
+    await new Promise((resolve) => window.setTimeout(resolve, 750));
+  }
 }
 
 function showSkeleton() {
@@ -115,7 +137,8 @@ async function inspectVideo() {
   showSkeleton();
   inspectButton.disabled = true;
   try {
-    videoInfo = await postJson("/api/info", { url });
+    const lookup = await postJson("/api/info", { url });
+    videoInfo = await waitForVideoInfo(lookup.id);
     const options = videoInfo.options || [];
     selectedVideoQuality = options.find((option) => option.id !== "mp3" && option.available)?.id || null;
     const audioAvailable = options.some((option) => option.id === "mp3" && option.available);
@@ -422,7 +445,7 @@ async function watchDownload(id, progress, button, fastButton, cancelButton, fas
   while (downloadRunning) {
     await new Promise((resolve) => window.setTimeout(resolve, 350));
     const response = await fetch(`/api/download/${encodeURIComponent(id)}`);
-    const job = await response.json();
+    const job = await responseJson(response);
     if (!response.ok) throw new Error(job.error || "The download status is no longer available.");
 
     if (job.status === "downloading") {

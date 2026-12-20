@@ -33,6 +33,8 @@ JOB_TTL_SECONDS = 60 * 60
 DOWNLOAD_SLOTS = threading.BoundedSemaphore(1)
 jobs: dict[str, dict] = {}
 jobs_lock = threading.Lock()
+info_jobs: dict[str, dict] = {}
+info_jobs_lock = threading.Lock()
 
 QUALITY_PRESETS = (
     ("2160p", 2160, "4K"),
@@ -59,6 +61,14 @@ def _cleanup_expired_jobs() -> None:
         ]
         for job_id in expired:
             _remove_job_directory(jobs.pop(job_id))
+    with info_jobs_lock:
+        expired_info_jobs = [
+            job_id
+            for job_id, job in info_jobs.items()
+            if now - job["created_at"] > JOB_TTL_SECONDS
+        ]
+        for job_id in expired_info_jobs:
+            info_jobs.pop(job_id)
 
 
 def _validated_url(value: object) -> str:
@@ -211,6 +221,39 @@ def _extract_video_info(url: str) -> dict:
     _add_cookiefile_option(options)
     with yt_dlp.YoutubeDL(options) as extractor:
         return extractor.extract_info(url, download=False)
+
+
+def _serialize_video_info(info: dict) -> dict:
+    return {
+        "title": info.get("title") or "Untitled video",
+        "uploader": info.get("uploader") or info.get("channel") or info.get("creator") or "Unknown creator",
+        "duration": info.get("duration"),
+        "thumbnail": info.get("thumbnail"),
+        "platform": _platform_name(info),
+        "options": _quality_options(info),
+    }
+
+
+def _run_info_lookup(job_id: str, url: str) -> None:
+    try:
+        info = _serialize_video_info(_extract_video_info(url))
+    except Exception as error:
+        message, _status = _friendly_error(error)
+        if isinstance(error, DownloadError):
+            app.logger.info("Video info could not be fetched: %s", error)
+        else:
+            app.logger.exception("Video info lookup failed")
+        with info_jobs_lock:
+            job = info_jobs.get(job_id)
+            if job:
+                job.update(status="error", error=message)
+    else:
+        with info_jobs_lock:
+            job = info_jobs.get(job_id)
+            if job:
+                job.update(status="completed", info=info)
+    finally:
+        DOWNLOAD_SLOTS.release()
 
 
 def _update_progress(job_id: str, **values: object) -> None:
@@ -385,26 +428,41 @@ def video_info():
     except ValueError as error:
         return jsonify(error=str(error)), 400
 
-    try:
-        info = _extract_video_info(url)
-    except Exception as error:
-        message, status = _friendly_error(error)
-        if isinstance(error, DownloadError):
-            app.logger.info("Video info could not be fetched: %s", error)
-        else:
-            app.logger.exception("Video info lookup failed")
-        return jsonify(error=message), status
+    if not DOWNLOAD_SLOTS.acquire(blocking=False):
+        return jsonify(error="Another video lookup or download is already running. Try again shortly."), 429
 
-    return jsonify(
-        {
-            "title": info.get("title") or "Untitled video",
-            "uploader": info.get("uploader") or info.get("channel") or info.get("creator") or "Unknown creator",
-            "duration": info.get("duration"),
-            "thumbnail": info.get("thumbnail"),
-            "platform": _platform_name(info),
-            "options": _quality_options(info),
-        }
-    )
+    job_id = secrets.token_urlsafe(18)
+    with info_jobs_lock:
+        info_jobs[job_id] = {"status": "processing", "created_at": time.time()}
+    try:
+        thread = threading.Thread(
+            target=_run_info_lookup,
+            args=(job_id, url),
+            name=f"info-{job_id[:8]}",
+            daemon=True,
+        )
+        thread.start()
+    except RuntimeError:
+        DOWNLOAD_SLOTS.release()
+        with info_jobs_lock:
+            info_jobs.pop(job_id, None)
+        app.logger.exception("Could not start video info lookup")
+        return jsonify(error="The video lookup couldn’t be started. Please try again."), 500
+    return jsonify(id=job_id), 202
+
+
+@app.get("/api/info/<job_id>")
+def video_info_status(job_id: str):
+    _cleanup_expired_jobs()
+    with info_jobs_lock:
+        job = info_jobs.get(job_id)
+        if not job:
+            return jsonify(error="This video lookup has expired. Please try again."), 404
+        if job["status"] == "completed":
+            return jsonify(status="completed", info=job["info"])
+        if job["status"] == "error":
+            return jsonify(status="error", error=job["error"])
+        return jsonify(status="processing"), 202
 
 
 @app.post("/api/download")
@@ -433,7 +491,7 @@ def start_download():
     if not ffmpeg_path:
         return jsonify(error="FFmpeg is required. Install it, then restart the app."), 503
     if not DOWNLOAD_SLOTS.acquire(blocking=False):
-        return jsonify(error="Two downloads are already in progress. Try again in a moment."), 429
+        return jsonify(error="Another video lookup or download is already running. Try again shortly."), 429
 
     job_id = secrets.token_urlsafe(18)
     try:

@@ -16,6 +16,15 @@ class StillframeApiTests(unittest.TestCase):
         app.app.config.update(TESTING=True)
         self.client = app.app.test_client()
 
+    def wait_for_info_result(self, job_id):
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            response = self.client.get(f"/api/info/{job_id}")
+            if response.status_code != 202:
+                return response
+            time.sleep(0.01)
+        self.fail("Video info lookup did not finish in time")
+
     def test_homepage_renders(self):
         response = self.client.get("/")
         self.assertEqual(response.status_code, 200)
@@ -44,8 +53,10 @@ class StillframeApiTests(unittest.TestCase):
             ],
         }
 
-        response = self.client.post("/api/info", json={"url": "https://youtu.be/example"})
-        data = response.get_json()
+        started = self.client.post("/api/info", json={"url": "https://youtu.be/example"})
+        self.assertEqual(started.status_code, 202)
+        response = self.wait_for_info_result(started.get_json()["id"])
+        data = response.get_json()["info"]
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(data["platform"], "YouTube")
@@ -55,6 +66,30 @@ class StillframeApiTests(unittest.TestCase):
         self.assertTrue(qualities["720p"]["available"])
         self.assertTrue(qualities["480p"]["available"])
         self.assertEqual(qualities["mp3"]["format"], "MP3 · 192 kbps")
+
+    def test_info_returns_immediately_while_extraction_runs_in_background(self):
+        extraction_started = threading.Event()
+        finish_extraction = threading.Event()
+
+        def slow_extract(_url):
+            extraction_started.set()
+            finish_extraction.wait(timeout=2)
+            return {"title": "A test film", "formats": []}
+
+        try:
+            with patch("app._extract_video_info", side_effect=slow_extract):
+                started = self.client.post("/api/info", json={"url": "https://youtu.be/example"})
+                self.assertEqual(started.status_code, 202)
+                self.assertTrue(extraction_started.wait(timeout=1))
+                status = self.client.get(f"/api/info/{started.get_json()['id']}")
+                self.assertEqual(status.status_code, 202)
+                self.assertEqual(status.get_json()["status"], "processing")
+                finish_extraction.set()
+                completed = self.wait_for_info_result(started.get_json()["id"])
+
+            self.assertEqual(completed.get_json()["status"], "completed")
+        finally:
+            finish_extraction.set()
 
     def test_quality_options_supports_combined_audio_video_formats(self):
         qualities = {
@@ -186,8 +221,10 @@ class StillframeApiTests(unittest.TestCase):
 
     @patch("app._extract_video_info", side_effect=DownloadError("Unsupported URL"))
     def test_unsupported_site_has_a_friendly_error(self, _extract_info):
-        response = self.client.post("/api/info", json={"url": "https://example.org/video"})
-        self.assertEqual(response.status_code, 422)
+        started = self.client.post("/api/info", json={"url": "https://example.org/video"})
+        self.assertEqual(started.status_code, 202)
+        response = self.wait_for_info_result(started.get_json()["id"])
+        self.assertEqual(response.get_json()["status"], "error")
         self.assertIn("isn’t supported", response.get_json()["error"])
 
     def test_cancel_endpoint_signals_an_active_job(self):
