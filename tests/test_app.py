@@ -73,17 +73,46 @@ class StillframeApiTests(unittest.TestCase):
                 return {}
 
         with (
-            patch("app.os.path.exists", return_value=True),
+            patch("app.os.path.exists", side_effect=lambda path: path == "/etc/secrets/cookies.txt"),
+            patch("app.shutil.copyfile") as copyfile,
             patch("app.yt_dlp.YoutubeDL", FakeExtractor),
         ):
             app._extract_video_info("https://youtu.be/example")
 
-        self.assertEqual(options_seen["cookiefile"], "/etc/secrets/cookies.txt")
+        copyfile.assert_called_once_with("/etc/secrets/cookies.txt", "/tmp/cookies.txt")
+        self.assertEqual(options_seen["cookiefile"], "/tmp/cookies.txt")
         self.assertTrue(options_seen["ignore_no_formats_error"])
         self.assertEqual(
             options_seen["extractor_args"],
             {"youtube": {"player_client": ["android", "ios", "tv_embedded"]}},
         )
+
+    def test_info_refreshes_stale_render_cookie_copy(self):
+        options_seen = {}
+
+        class FakeExtractor:
+            def __init__(self, options):
+                options_seen.update(options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def extract_info(self, _url, download=False):
+                return {}
+
+        with (
+            patch("app.os.path.exists", return_value=True),
+            patch("app.os.path.getmtime", side_effect=[2, 1]),
+            patch("app.shutil.copyfile") as copyfile,
+            patch("app.yt_dlp.YoutubeDL", FakeExtractor),
+        ):
+            app._extract_video_info("https://youtu.be/example")
+
+        copyfile.assert_called_once_with("/etc/secrets/cookies.txt", "/tmp/cookies.txt")
+        self.assertEqual(options_seen["cookiefile"], "/tmp/cookies.txt")
 
     def test_info_works_without_render_cookie_file(self):
         options_seen = {}
@@ -208,7 +237,8 @@ class StillframeApiTests(unittest.TestCase):
 
         try:
             with (
-                patch("app.os.path.exists", return_value=True),
+                patch("app.os.path.exists", side_effect=lambda path: path == "/etc/secrets/cookies.txt"),
+                patch("app.shutil.copyfile"),
                 patch("app.yt_dlp.YoutubeDL", FakeDownloader),
                 patch("app.DOWNLOAD_SLOTS.release"),
             ):
@@ -220,7 +250,7 @@ class StillframeApiTests(unittest.TestCase):
                     ffmpeg_path="test-ffmpeg",
                 )
 
-            self.assertEqual(options_seen["cookiefile"], "/etc/secrets/cookies.txt")
+            self.assertEqual(options_seen["cookiefile"], "/tmp/cookies.txt")
             self.assertEqual(options_seen["ffmpeg_location"], "test-ffmpeg")
             self.assertEqual(
                 options_seen["format"],

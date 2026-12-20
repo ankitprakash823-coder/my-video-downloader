@@ -172,8 +172,15 @@ def _quality_options(info: dict) -> list[dict]:
 
 
 def _add_cookiefile_option(options: dict) -> None:
-    if os.path.exists("/etc/secrets/cookies.txt"):
-        options["cookiefile"] = "/etc/secrets/cookies.txt"
+    source_path = "/etc/secrets/cookies.txt"
+    writable_path = "/tmp/cookies.txt"
+    if os.path.exists(source_path):
+        should_copy = not os.path.exists(writable_path)
+        if not should_copy:
+            should_copy = os.path.getmtime(source_path) > os.path.getmtime(writable_path)
+        if should_copy:
+            shutil.copyfile(source_path, writable_path)
+        options["cookiefile"] = writable_path
 
 
 def _get_ffmpeg_path() -> str:
