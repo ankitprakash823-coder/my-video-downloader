@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import os
 import secrets
 import shutil
 import tempfile
@@ -12,6 +13,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
+import imageio_ffmpeg
 import yt_dlp
 from flask import Flask, jsonify, render_template, request, send_file
 from werkzeug.exceptions import BadRequest
@@ -169,8 +171,18 @@ def _quality_options(info: dict) -> list[dict]:
     return options
 
 
+def _add_cookiefile_option(options: dict) -> None:
+    if os.path.exists("/etc/secrets/cookies.txt"):
+        options["cookiefile"] = "/etc/secrets/cookies.txt"
+
+
+def _get_ffmpeg_path() -> str:
+    return shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
+
+
 def _extract_video_info(url: str) -> dict:
     options = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True}
+    _add_cookiefile_option(options)
     with yt_dlp.YoutubeDL(options) as extractor:
         return extractor.extract_info(url, download=False)
 
@@ -182,8 +194,15 @@ def _update_progress(job_id: str, **values: object) -> None:
             job.update(values)
 
 
-def _run_download(job_id: str, url: str, quality: str, fast: bool = False) -> None:
+def _run_download(
+    job_id: str,
+    url: str,
+    quality: str,
+    fast: bool = False,
+    ffmpeg_path: str | None = None,
+) -> None:
     job = jobs[job_id]
+    ffmpeg_path = ffmpeg_path or _get_ffmpeg_path()
     directory = job["directory"]
     output_template = str(Path(directory) / "%(title).180B [%(id)s].%(ext)s")
     stream_totals: dict[str, tuple[int, int]] = {}
@@ -236,7 +255,9 @@ def _run_download(job_id: str, url: str, quality: str, fast: bool = False) -> No
         "postprocessor_hooks": [postprocessor_hook],
         "continuedl": True,
         "overwrites": True,
+        "ffmpeg_location": ffmpeg_path,
     }
+    _add_cookiefile_option(ydl_options)
     if fast:
         ydl_options.update(
             {
@@ -379,7 +400,8 @@ def start_download():
     fast = payload.get("fast") is True
     if fast and quality == "mp3":
         return jsonify(error="Fast download is available for MP4 video only."), 400
-    if not shutil.which("ffmpeg"):
+    ffmpeg_path = _get_ffmpeg_path()
+    if not ffmpeg_path:
         return jsonify(error="FFmpeg is required. Install it, then restart the app."), 503
     if not DOWNLOAD_SLOTS.acquire(blocking=False):
         return jsonify(error="Two downloads are already in progress. Try again in a moment."), 429
@@ -406,7 +428,7 @@ def start_download():
     try:
         thread = threading.Thread(
             target=_run_download,
-            args=(job_id, url, quality, fast),
+            args=(job_id, url, quality, fast, ffmpeg_path),
             name=f"download-{job_id[:8]}",
             daemon=True,
         )

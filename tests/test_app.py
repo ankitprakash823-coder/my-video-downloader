@@ -56,6 +56,70 @@ class StillframeApiTests(unittest.TestCase):
         self.assertTrue(qualities["480p"]["available"])
         self.assertEqual(qualities["mp3"]["format"], "MP3 · 192 kbps")
 
+    def test_info_uses_render_cookie_file_when_available(self):
+        options_seen = {}
+
+        class FakeExtractor:
+            def __init__(self, options):
+                options_seen.update(options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def extract_info(self, _url, download=False):
+                return {}
+
+        with (
+            patch("app.os.path.exists", return_value=True),
+            patch("app.yt_dlp.YoutubeDL", FakeExtractor),
+        ):
+            app._extract_video_info("https://youtu.be/example")
+
+        self.assertEqual(options_seen["cookiefile"], "/etc/secrets/cookies.txt")
+
+    def test_info_works_without_render_cookie_file(self):
+        options_seen = {}
+
+        class FakeExtractor:
+            def __init__(self, options):
+                options_seen.update(options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def extract_info(self, _url, download):
+                return {}
+
+        with (
+            patch("app.os.path.exists", return_value=False),
+            patch("app.yt_dlp.YoutubeDL", FakeExtractor),
+        ):
+            app._extract_video_info("https://youtu.be/example")
+
+        self.assertNotIn("cookiefile", options_seen)
+
+    def test_get_ffmpeg_path_prefers_system_ffmpeg(self):
+        with (
+            patch("app.shutil.which", return_value="system-ffmpeg"),
+            patch("app.imageio_ffmpeg.get_ffmpeg_exe") as get_bundled_ffmpeg,
+        ):
+            self.assertEqual(app._get_ffmpeg_path(), "system-ffmpeg")
+
+        get_bundled_ffmpeg.assert_not_called()
+
+    def test_get_ffmpeg_path_falls_back_to_imageio_ffmpeg(self):
+        with (
+            patch("app.shutil.which", return_value=None),
+            patch("app.imageio_ffmpeg.get_ffmpeg_exe", return_value="bundled-ffmpeg"),
+        ):
+            self.assertEqual(app._get_ffmpeg_path(), "bundled-ffmpeg")
+
     @patch("app._extract_video_info", side_effect=DownloadError("Unsupported URL"))
     def test_unsupported_site_has_a_friendly_error(self, _extract_info):
         response = self.client.post("/api/info", json={"url": "https://example.org/video"})
@@ -138,9 +202,21 @@ class StillframeApiTests(unittest.TestCase):
                 (Path(directory) / "fast.mp4").write_bytes(b"video")
 
         try:
-            with patch("app.yt_dlp.YoutubeDL", FakeDownloader), patch("app.DOWNLOAD_SLOTS.release"):
-                app._run_download(job_id, "https://example.org/video", "2160p", fast=True)
+            with (
+                patch("app.os.path.exists", return_value=True),
+                patch("app.yt_dlp.YoutubeDL", FakeDownloader),
+                patch("app.DOWNLOAD_SLOTS.release"),
+            ):
+                app._run_download(
+                    job_id,
+                    "https://example.org/video",
+                    "2160p",
+                    fast=True,
+                    ffmpeg_path="test-ffmpeg",
+                )
 
+            self.assertEqual(options_seen["cookiefile"], "/etc/secrets/cookies.txt")
+            self.assertEqual(options_seen["ffmpeg_location"], "test-ffmpeg")
             self.assertEqual(
                 options_seen["format"],
                 "bestvideo[height<=480]+bestaudio/best[height<=480]",
@@ -201,6 +277,16 @@ class StillframeApiTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 400)
         self.assertIn("MP4 video only", response.get_json()["error"])
+
+    def test_download_reports_missing_ffmpeg_when_no_path_is_available(self):
+        with patch("app._get_ffmpeg_path", return_value=None):
+            response = self.client.post(
+                "/api/download",
+                json={"url": "https://youtu.be/example", "quality": "480p"},
+            )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("FFmpeg is required", response.get_json()["error"])
 
     def test_progress_does_not_drop_when_a_second_stream_starts(self):
         job_id = "monotonic-progress-test"
