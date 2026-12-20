@@ -479,36 +479,35 @@ async function watchDownload(id, progress, button, fastButton, cancelButton, fas
       activeJobId = null;
       updateDownloadProgress(progress, 100, `Your ${mediaLabel} is ready`);
       cancelButton.hidden = true;
-      button.classList.add("is-success");
-      button.querySelector("svg").innerHTML = '<path d="m4 10 4 4 8-8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>';
-      button.querySelector("span").textContent = "Saved";
-      button.disabled = false;
-      triggerBrowserDownload(id);
-      saveToHistory(videoInfo.title, videoInfo.platform, historyLabel);
-      showToast(`Your ${format.toUpperCase()} is ready in your browser downloads.`, "success");
-      window.setTimeout(() => {
-        downloadRunning = false;
-        setFormatControlsDisabled(false);
-        if (button.isConnected) {
+      setFormatControlsDisabled(true);
+      button.disabled = true;
+      fastButton.disabled = true;
+
+      const saveLink = document.createElement("a");
+      saveLink.className = "download-button ready-download-link";
+      saveLink.href = `/api/download/${encodeURIComponent(id)}/file`;
+      saveLink.download = job.filename || (format === "mp3" ? "audio.mp3" : "video.mp4");
+      saveLink.innerHTML = '<svg viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 3.5v8m0 0 3-3m-3 3-3-3M4.5 13.5v2A1.5 1.5 0 0 0 6 17h8a1.5 1.5 0 0 0 1.5-1.5v-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Save to phone</span>';
+      button.replaceWith(saveLink);
+      updateDownloadProgress(progress, 100, "Ready — tap Save to phone to start saving");
+      showToast("Your file is ready. Tap “Save to phone” to begin the download.", "success");
+
+      saveLink.addEventListener("click", () => {
+        saveToHistory(videoInfo.title, videoInfo.platform, historyLabel);
+        window.setTimeout(() => {
+          if (!saveLink.isConnected) return;
+          saveLink.replaceWith(button);
           button.disabled = false;
-          fastButton.disabled = false;
-          button.classList.remove("is-success");
-          button.querySelector("svg").innerHTML = '<path d="M10 3.5v8m0 0 3-3m-3 3-3-3M4.5 13.5v2A1.5 1.5 0 0 0 6 17h8a1.5 1.5 0 0 0 1.5-1.5v-2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>';
           button.querySelector("span").textContent = `Download ${format.toUpperCase()} again`;
-        }
-      }, 2600);
+          fastButton.disabled = false;
+          progress.hidden = true;
+          setFormatControlsDisabled(false);
+          showToast("Download started. Check your browser downloads or Android notifications.", "success");
+        }, 1000);
+      }, { once: true });
       return;
     }
   }
-}
-
-function triggerBrowserDownload(id) {
-  const link = document.createElement("a");
-  link.href = `/api/download/${encodeURIComponent(id)}/file`;
-  link.hidden = true;
-  document.body.append(link);
-  link.click();
-  link.remove();
 }
 
 function formatBytes(bytes) {

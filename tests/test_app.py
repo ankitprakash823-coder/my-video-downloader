@@ -603,6 +603,8 @@ class StillframeApiTests(unittest.TestCase):
             with patch("app._remove_job_directory", wraps=app._remove_job_directory) as cleanup:
                 response = self.client.get(f"/api/download/{job_id}/file")
                 self.assertEqual(response.status_code, 200)
+                self.assertIn("attachment", response.headers["Content-Disposition"])
+                self.assertIn(filepath.name, response.headers["Content-Disposition"])
                 response.close()
                 cleanup.assert_called_once()
             self.assertFalse(Path(directory).exists())

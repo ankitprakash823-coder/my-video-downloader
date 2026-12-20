@@ -384,6 +384,7 @@ kbd { padding: 2px 5px; border: 1px solid rgba(255,255,255,.09); border-radius: 
   font-size: 12px;
   font-weight: 650;
   cursor: pointer;
+  text-decoration: none;
   transition: transform .2s var(--ease), box-shadow .2s ease, filter .2s ease;
 }
 
