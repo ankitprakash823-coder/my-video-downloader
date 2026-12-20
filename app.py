@@ -181,7 +181,14 @@ def _get_ffmpeg_path() -> str:
 
 
 def _extract_video_info(url: str) -> dict:
-    options = {"quiet": True, "no_warnings": True, "noplaylist": True, "skip_download": True}
+    options = {
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "skip_download": True,
+        "ignore_no_formats_error": True,
+        "extractor_args": {"youtube": {"player_client": ["android", "ios", "tv_embedded"]}},
+    }
     _add_cookiefile_option(options)
     with yt_dlp.YoutubeDL(options) as extractor:
         return extractor.extract_info(url, download=False)
@@ -256,12 +263,13 @@ def _run_download(
         "continuedl": True,
         "overwrites": True,
         "ffmpeg_location": ffmpeg_path,
+        "extractor_args": {"youtube": {"player_client": ["android", "ios", "tv_embedded"]}},
     }
     _add_cookiefile_option(ydl_options)
     if fast:
         ydl_options.update(
             {
-                "format": "bestvideo[height<=480]+bestaudio/best[height<=480]",
+                "format": "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
                 "concurrent_fragment_downloads": 4,
                 "merge_output_format": "mp4",
             }
@@ -283,7 +291,7 @@ def _run_download(
         max_height = int(quality.removesuffix("p"))
         ydl_options["format"] = (
             f"bestvideo[height<={max_height}]+bestaudio/"
-            f"best[height<={max_height}]"
+            f"best[height<={max_height}]/best"
         )
         ydl_options["merge_output_format"] = "mp4"
 

@@ -79,6 +79,11 @@ class StillframeApiTests(unittest.TestCase):
             app._extract_video_info("https://youtu.be/example")
 
         self.assertEqual(options_seen["cookiefile"], "/etc/secrets/cookies.txt")
+        self.assertTrue(options_seen["ignore_no_formats_error"])
+        self.assertEqual(
+            options_seen["extractor_args"],
+            {"youtube": {"player_client": ["android", "ios", "tv_embedded"]}},
+        )
 
     def test_info_works_without_render_cookie_file(self):
         options_seen = {}
@@ -219,7 +224,11 @@ class StillframeApiTests(unittest.TestCase):
             self.assertEqual(options_seen["ffmpeg_location"], "test-ffmpeg")
             self.assertEqual(
                 options_seen["format"],
-                "bestvideo[height<=480]+bestaudio/best[height<=480]",
+                "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+            )
+            self.assertEqual(
+                options_seen["extractor_args"],
+                {"youtube": {"player_client": ["android", "ios", "tv_embedded"]}},
             )
             self.assertEqual(options_seen["concurrent_fragment_downloads"], 4)
             with app.jobs_lock:
@@ -292,6 +301,7 @@ class StillframeApiTests(unittest.TestCase):
         job_id = "monotonic-progress-test"
         directory = tempfile.mkdtemp(prefix="stillframe-progress-test-")
         progress_values = []
+        options_seen = {}
         with app.jobs_lock:
             app.jobs[job_id] = {
                 "status": "queued",
@@ -301,6 +311,7 @@ class StillframeApiTests(unittest.TestCase):
 
         class FakeDownloader:
             def __init__(self, options):
+                options_seen.update(options)
                 self.options = options
 
             def __enter__(self):
@@ -334,6 +345,10 @@ class StillframeApiTests(unittest.TestCase):
 
             self.assertGreaterEqual(len(progress_values), 3)
             self.assertEqual(progress_values, sorted(progress_values))
+            self.assertEqual(
+                options_seen["format"],
+                "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+            )
         finally:
             shutil.rmtree(directory, ignore_errors=True)
             with app.jobs_lock:
