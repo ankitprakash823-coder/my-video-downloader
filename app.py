@@ -217,10 +217,7 @@ def _add_cookiefile_option(options: dict) -> None:
     source_path = "/etc/secrets/cookies.txt"
     writable_path = "/tmp/cookies.txt"
     if os.path.exists(source_path):
-        should_copy = not os.path.exists(writable_path)
-        if not should_copy:
-            should_copy = os.path.getmtime(source_path) > os.path.getmtime(writable_path)
-        if should_copy:
+        if not os.path.exists(writable_path):
             shutil.copyfile(source_path, writable_path)
         options["cookiefile"] = writable_path
 
@@ -243,6 +240,7 @@ def _extract_video_info(url: str) -> dict:
         "noplaylist": True,
         "skip_download": True,
         "ignore_no_formats_error": True,
+        "extract_flat": False,
     }
     _add_youtube_js_runtime_options(options)
     _add_cookiefile_option(options)
@@ -354,7 +352,8 @@ def _run_download(
         "ffmpeg_location": ffmpeg_path,
         "buffersize": 1024 * 64,
         "http_chunk_size": 1048576,
-        "concurrent_fragment_downloads": 4,
+        "concurrent_fragment_downloads": 8,
+        "retries": 3,
     }
     _add_youtube_js_runtime_options(ydl_options)
     _add_cookiefile_option(ydl_options)
@@ -383,11 +382,17 @@ def _run_download(
         )
     else:
         max_height = int(quality.removesuffix("p"))
-        ydl_options["format"] = (
-            f"best[height={max_height}][ext=mp4]/"
-            f"bestvideo[height<={max_height}]+bestaudio/"
-            f"best[height<={max_height}]/best"
-        )
+        if max_height <= 720:
+            ydl_options["format"] = (
+                f"best[height<={max_height}][ext=mp4]/"
+                f"bestvideo[height<={max_height}]+bestaudio/"
+                f"best[height<={max_height}]/best"
+            )
+        else:
+            ydl_options["format"] = (
+                f"bestvideo[height<={max_height}]+bestaudio/"
+                f"best[height<={max_height}]/best"
+            )
         ydl_options["merge_output_format"] = "mp4"
 
     try:

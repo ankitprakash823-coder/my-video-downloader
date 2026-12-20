@@ -197,10 +197,11 @@ class StillframeApiTests(unittest.TestCase):
         copyfile.assert_called_once_with("/etc/secrets/cookies.txt", "/tmp/cookies.txt")
         self.assertEqual(options_seen["cookiefile"], "/tmp/cookies.txt")
         self.assertTrue(options_seen["ignore_no_formats_error"])
+        self.assertFalse(options_seen["extract_flat"])
         self.assertEqual(options_seen["js_runtimes"], {"node": {"path": "/usr/bin/node"}})
         self.assertEqual(options_seen["remote_components"], ["ejs:github"])
 
-    def test_info_refreshes_stale_render_cookie_copy(self):
+    def test_info_does_not_copy_cookie_again_when_tmp_copy_exists(self):
         options_seen = {}
 
         class FakeExtractor:
@@ -218,13 +219,12 @@ class StillframeApiTests(unittest.TestCase):
 
         with (
             patch("app.os.path.exists", return_value=True),
-            patch("app.os.path.getmtime", side_effect=[2, 1]),
             patch("app.shutil.copyfile") as copyfile,
             patch("app.yt_dlp.YoutubeDL", FakeExtractor),
         ):
             app._extract_video_info("https://youtu.be/example")
 
-        copyfile.assert_called_once_with("/etc/secrets/cookies.txt", "/tmp/cookies.txt")
+        copyfile.assert_not_called()
         self.assertEqual(options_seen["cookiefile"], "/tmp/cookies.txt")
 
     def test_info_works_without_render_cookie_file(self):
@@ -379,9 +379,52 @@ class StillframeApiTests(unittest.TestCase):
             self.assertEqual(options_seen["remote_components"], ["ejs:github"])
             self.assertEqual(options_seen["buffersize"], 1024 * 64)
             self.assertEqual(options_seen["http_chunk_size"], 1048576)
-            self.assertEqual(options_seen["concurrent_fragment_downloads"], 4)
+            self.assertEqual(options_seen["concurrent_fragment_downloads"], 8)
+            self.assertEqual(options_seen["retries"], 3)
             with app.jobs_lock:
                 self.assertEqual(app.jobs[job_id]["status"], "completed")
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+            with app.jobs_lock:
+                app.jobs.pop(job_id, None)
+
+    def test_high_resolution_download_keeps_adaptive_stream_format_first(self):
+        job_id = "high-resolution-format-test"
+        directory = tempfile.mkdtemp(prefix="stillframe-high-resolution-test-")
+        options_seen = {}
+        with app.jobs_lock:
+            app.jobs[job_id] = {
+                "status": "queued",
+                "directory": directory,
+                "cancel_event": threading.Event(),
+            }
+
+        class FakeDownloader:
+            def __init__(self, options):
+                options_seen.update(options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def download(self, _urls):
+                (Path(directory) / "video.mp4").write_bytes(b"video")
+
+        try:
+            with patch("app.yt_dlp.YoutubeDL", FakeDownloader), patch("app.DOWNLOAD_SLOTS.release"):
+                app._run_download(
+                    job_id,
+                    "https://example.org/video",
+                    "1080p",
+                    ffmpeg_path="test-ffmpeg",
+                )
+
+            self.assertEqual(
+                options_seen["format"],
+                "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+            )
         finally:
             shutil.rmtree(directory, ignore_errors=True)
             with app.jobs_lock:
@@ -496,9 +539,10 @@ class StillframeApiTests(unittest.TestCase):
             self.assertEqual(progress_values, sorted(progress_values))
             self.assertEqual(
                 options_seen["format"],
-                "best[height=480][ext=mp4]/bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+                "best[height<=480][ext=mp4]/bestvideo[height<=480]+bestaudio/best[height<=480]/best",
             )
-            self.assertEqual(options_seen["concurrent_fragment_downloads"], 4)
+            self.assertEqual(options_seen["concurrent_fragment_downloads"], 8)
+            self.assertEqual(options_seen["retries"], 3)
         finally:
             shutil.rmtree(directory, ignore_errors=True)
             with app.jobs_lock:
