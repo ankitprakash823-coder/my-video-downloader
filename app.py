@@ -177,12 +177,13 @@ def _quality_options(info: dict) -> list[dict]:
     video_formats_without_dimensions = has_video and not video_formats
     options = []
     for key, height, label in QUALITY_PRESETS:
-        matching = [item for item in video_formats if item["height"] >= height]
+        matching = [item for item in video_formats if item["height"] <= height]
         selected = max(
-            matching,
+            matching or video_formats,
             key=lambda item: (item.get("height") or 0, item.get("tbr") or 0),
             default=None,
         )
+        quality_available = any(item["height"] >= height for item in video_formats)
         byte_count = None
         if selected:
             byte_count = selected.get("filesize") or selected.get("filesize_approx")
@@ -197,7 +198,7 @@ def _quality_options(info: dict) -> list[dict]:
                 "label": label,
                 "format": "MP4",
                 "size": _format_size(byte_count) or "Size varies",
-                "available": selected is not None or video_formats_without_dimensions,
+                "available": quality_available or video_formats_without_dimensions,
             }
         )
     options.append(

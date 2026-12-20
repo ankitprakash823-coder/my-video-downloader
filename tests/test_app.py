@@ -138,6 +138,27 @@ class StillframeApiTests(unittest.TestCase):
         self.assertTrue(qualities["480p"]["available"])
         self.assertTrue(qualities["mp3"]["available"])
 
+    def test_quality_options_estimate_size_for_each_resolution(self):
+        qualities = {
+            option["id"]: option
+            for option in app._quality_options(
+                {
+                    "formats": [
+                        {"height": 480, "vcodec": "avc1", "acodec": "none", "filesize": 1_000_000},
+                        {"height": 720, "vcodec": "avc1", "acodec": "none", "filesize": 2_000_000},
+                        {"height": 1080, "vcodec": "avc1", "acodec": "none", "filesize": 4_000_000},
+                        {"height": 2160, "vcodec": "avc1", "acodec": "none", "filesize": 8_000_000},
+                        {"vcodec": "none", "acodec": "mp4a", "filesize": 500_000},
+                    ]
+                }
+            )
+        }
+
+        self.assertEqual(qualities["480p"]["size"], "1.4 MB")
+        self.assertEqual(qualities["720p"]["size"], "2.4 MB")
+        self.assertEqual(qualities["1080p"]["size"], "4.3 MB")
+        self.assertEqual(qualities["2160p"]["size"], "8.1 MB")
+
     def test_quality_options_does_not_treat_storyboards_as_audio_or_video(self):
         qualities = {
             option["id"]: option
