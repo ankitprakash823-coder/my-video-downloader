@@ -263,6 +263,20 @@ def _is_no_formats_error(error: Exception) -> bool:
     )
 
 
+def _is_retryable_youtube_error(error: Exception) -> bool:
+    message = str(error).lower()
+    return _is_no_formats_error(error) or any(
+        phrase in message
+        for phrase in (
+            "confirm you're not a bot",
+            "confirm you’re not a bot",
+            "javascript challenge",
+            "challenge solving failed",
+            "unable to extract player response",
+        )
+    )
+
+
 def _extract_info_with_options(url: str, options: dict) -> dict:
     with yt_dlp.YoutubeDL(options) as extractor:
         return extractor.extract_info(url, download=False)
@@ -289,9 +303,9 @@ def _extract_video_info(url: str) -> dict:
     try:
         info = _extract_info_with_options(url, options)
     except DownloadError as error:
-        if not _is_no_formats_error(error):
+        if not _is_retryable_youtube_error(error):
             raise
-        app.logger.warning("No YouTube formats with cookies; retrying metadata lookup without cookies")
+        app.logger.warning("YouTube lookup failed with cookies; retrying metadata lookup without cookies")
         return _extract_info_with_options(url, fallback_options)
 
     if any(option["available"] for option in _quality_options(info)):
@@ -310,10 +324,10 @@ def _download_with_cookie_fallback(url: str, options: dict, directory: str) -> N
     try:
         _download_with_options(url, options)
     except DownloadError as error:
-        if "cookiefile" not in options or not _is_no_formats_error(error):
+        if "cookiefile" not in options or not _is_retryable_youtube_error(error):
             raise
 
-        app.logger.warning("No YouTube download format with cookies; retrying without cookies")
+        app.logger.warning("YouTube download failed with cookies; retrying without cookies")
         for partial_file in Path(directory).iterdir():
             if partial_file.is_file():
                 partial_file.unlink()

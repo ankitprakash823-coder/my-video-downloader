@@ -288,6 +288,42 @@ class StillframeApiTests(unittest.TestCase):
         self.assertNotIn("cookiefile", extractor_options[1])
         self.assertTrue(app._quality_options(info)[2]["available"])
 
+    def test_info_retries_without_cookies_when_youtube_challenge_fails(self):
+        extractor_options = []
+
+        class FakeExtractor:
+            def __init__(self, options):
+                self.options = options.copy()
+                extractor_options.append(self.options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def extract_info(self, _url, download=False):
+                if "cookiefile" in self.options:
+                    raise DownloadError("Sign in to confirm you're not a bot")
+                return {
+                    "formats": [
+                        {"height": 720, "vcodec": "avc1", "acodec": "mp4a"},
+                    ]
+                }
+
+        with (
+            patch("app.os.path.exists", side_effect=lambda path: path == "/etc/secrets/cookies.txt"),
+            patch("app.shutil.copyfile"),
+            patch("app.shutil.which", return_value=None),
+            patch("app.yt_dlp.YoutubeDL", FakeExtractor),
+        ):
+            info = app._extract_video_info("https://youtu.be/example")
+
+        self.assertEqual(len(extractor_options), 2)
+        self.assertIn("cookiefile", extractor_options[0])
+        self.assertNotIn("cookiefile", extractor_options[1])
+        self.assertTrue(app._quality_options(info)[2]["available"])
+
     def test_info_works_without_render_cookie_file(self):
         options_seen = {}
 
