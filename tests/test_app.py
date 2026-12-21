@@ -42,7 +42,17 @@ class StillframeApiTests(unittest.TestCase):
         cases = (
             (
                 DownloadError("Requested format is not available"),
-                "doesn’t offer the selected quality",
+                "selected quality isn’t available",
+                422,
+            ),
+            (
+                DownloadError("No downloadable audio or video streams were returned"),
+                "no downloadable audio or video streams",
+                422,
+            ),
+            (
+                DownloadError("Sign in to confirm you're not a bot"),
+                "didn’t provide playable streams",
                 422,
             ),
             (
@@ -104,7 +114,12 @@ class StillframeApiTests(unittest.TestCase):
         def slow_extract(_url):
             extraction_started.set()
             finish_extraction.wait(timeout=2)
-            return {"title": "A test film", "formats": []}
+            return {
+                "title": "A test film",
+                "formats": [
+                    {"format_id": "sb0", "vcodec": "none", "acodec": "none"},
+                ],
+            }
 
         try:
             with patch("app._extract_video_info", side_effect=slow_extract):
@@ -117,7 +132,8 @@ class StillframeApiTests(unittest.TestCase):
                 finish_extraction.set()
                 completed = self.wait_for_info_result(started.get_json()["id"])
 
-            self.assertEqual(completed.get_json()["status"], "completed")
+            self.assertEqual(completed.get_json()["status"], "error")
+            self.assertIn("no downloadable audio or video streams", completed.get_json()["error"])
         finally:
             finish_extraction.set()
 

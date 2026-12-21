@@ -96,21 +96,43 @@ def _validated_url(value: object) -> str:
 
 def _friendly_error(error: Exception) -> tuple[str, int]:
     message = str(error).lower()
+    if any(
+        term in message
+        for term in (
+            "confirm you're not a bot",
+            "confirm you’re not a bot",
+            "javascript challenge",
+            "challenge solving failed",
+            "unable to extract player response",
+        )
+    ):
+        return (
+            "YouTube didn’t provide playable streams to the server. It may be limiting automated requests; "
+            "try again later or use a different public video.",
+            422,
+        )
     if any(term in message for term in ("private video", "sign in", "login required", "age-restricted")):
         return (
             "This video is private or restricted. Check that it’s public and try another video if needed.",
             422,
         )
+    if "requested format is not available" in message:
+        return (
+            "The selected quality isn’t available for this video. Try a lower quality or choose another video.",
+            422,
+        )
     if any(
         term in message
         for term in (
-            "requested format is not available",
             "no video formats found",
             "no formats found",
+            "no downloadable audio or video streams",
         )
     ):
         return (
-            "This video doesn’t offer the selected quality. Try another available quality or a different video.",
+            "The video details loaded, but no downloadable audio or video streams were returned. "
+            "This can happen when YouTube temporarily limits the server or the video is restricted. "
+            "Try again later or use another public video.",
             422,
         )
     if any(term in message for term in ("unsupported url", "unsupported site", "no suitable extractor")):
@@ -249,13 +271,17 @@ def _extract_video_info(url: str) -> dict:
 
 
 def _serialize_video_info(info: dict) -> dict:
+    options = _quality_options(info)
+    if not any(option["available"] for option in options):
+        raise DownloadError("No downloadable audio or video streams were returned")
+
     return {
         "title": info.get("title") or "Untitled video",
         "uploader": info.get("uploader") or info.get("channel") or info.get("creator") or "Unknown creator",
         "duration": info.get("duration"),
         "thumbnail": info.get("thumbnail"),
         "platform": _platform_name(info),
-        "options": _quality_options(info),
+        "options": options,
     }
 
 
