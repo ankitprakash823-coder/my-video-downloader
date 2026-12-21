@@ -17,6 +17,8 @@ class StillframeApiTests(unittest.TestCase):
         self.client = app.app.test_client()
         with app.info_cache_lock:
             app.INFO_CACHE.clear()
+        with app.direct_streams_lock:
+            app.direct_streams.clear()
 
     def wait_for_info_result(self, job_id):
         deadline = time.monotonic() + 2
@@ -231,6 +233,194 @@ class StillframeApiTests(unittest.TestCase):
 
         self.assertFalse(qualities["720p"]["available"])
         self.assertFalse(qualities["mp3"]["available"])
+
+    def test_direct_mp4_selection_requires_a_combined_youtube_format(self):
+        info = {
+            "extractor_key": "Youtube",
+            "formats": [
+                {
+                    "format_id": "video-only",
+                    "url": "https://rr1.googlevideo.com/video-only",
+                    "ext": "mp4",
+                    "height": 720,
+                    "vcodec": "avc1",
+                    "acodec": "none",
+                },
+                {
+                    "format_id": "combined-480",
+                    "url": "https://rr1.googlevideo.com/combined-480",
+                    "ext": "mp4",
+                    "height": 480,
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                },
+                {
+                    "format_id": "combined-720",
+                    "url": "https://rr1.googlevideo.com/combined-720",
+                    "ext": "mp4",
+                    "height": 720,
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                },
+            ],
+        }
+
+        self.assertEqual(app._select_direct_mp4(info, 480)["format_id"], "combined-480")
+        self.assertEqual(app._select_direct_mp4(info, 720)["format_id"], "combined-720")
+        self.assertEqual(app._select_direct_mp4(info, 1080)["format_id"], "combined-720")
+
+    def test_download_api_returns_direct_stream_when_combined_mp4_is_available(self):
+        info = {
+            "extractor_key": "Youtube",
+            "title": "Direct video",
+            "formats": [
+                {
+                    "url": "https://rr1.googlevideo.com/video",
+                    "ext": "mp4",
+                    "height": 480,
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                },
+            ],
+        }
+
+        with (
+            patch("app._get_cached_video_info", return_value=info),
+            patch("app._probe_direct_stream", return_value=True),
+            patch(
+                "app._register_direct_stream",
+                return_value=("direct-token", "direct-video.mp4"),
+            ) as register,
+            patch("app._get_ffmpeg_path") as get_ffmpeg,
+        ):
+            response = self.client.post(
+                "/api/download",
+                json={"url": "https://youtu.be/example", "quality": "480p"},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["mode"], "direct")
+        self.assertEqual(response.get_json()["url"], "/api/direct-download/direct-token")
+        register.assert_called_once()
+        get_ffmpeg.assert_not_called()
+
+    def test_download_falls_back_to_background_when_direct_probe_fails(self):
+        info = {
+            "extractor_key": "Youtube",
+            "title": "Fallback video",
+            "formats": [
+                {
+                    "url": "https://rr1.googlevideo.com/video",
+                    "ext": "mp4",
+                    "height": 480,
+                    "vcodec": "avc1",
+                    "acodec": "mp4a",
+                },
+            ],
+        }
+
+        class FakeThread:
+            def __init__(self, **_kwargs):
+                pass
+
+            def start(self):
+                pass
+
+        response = None
+        job_id = None
+        with (
+            patch("app._get_cached_video_info", return_value=info),
+            patch("app._probe_direct_stream", return_value=False),
+            patch("app._get_ffmpeg_path", return_value="test-ffmpeg"),
+            patch("app.DOWNLOAD_SLOTS.acquire", return_value=True),
+            patch("app.DOWNLOAD_SLOTS.release"),
+            patch("app.threading.Thread", FakeThread),
+        ):
+            response = self.client.post(
+                "/api/download",
+                json={"url": "https://youtu.be/example", "quality": "480p"},
+            )
+
+        self.assertEqual(response.status_code, 202)
+        self.assertNotIn("mode", response.get_json())
+        job_id = response.get_json()["id"]
+        with app.jobs_lock:
+            job = app.jobs.pop(job_id)
+        app._remove_job_directory(job)
+
+    def test_direct_download_proxies_upstream_chunks_and_releases_slot(self):
+        stream_id = "direct-stream-test"
+
+        class FakeUpstream:
+            status_code = 206
+            headers = {
+                "Content-Type": "video/mp4",
+                "Content-Length": "5",
+                "Content-Range": "bytes 0-4/10",
+                "Accept-Ranges": "bytes",
+            }
+
+            def iter_content(self, chunk_size):
+                self.chunk_size = chunk_size
+                return iter([b"video"])
+
+            def close(self):
+                self.closed = True
+
+        upstream = FakeUpstream()
+        self.assertTrue(app.DOWNLOAD_SLOTS.acquire(blocking=False))
+        with app.direct_streams_lock:
+            app.direct_streams[stream_id] = {
+                "created_at": time.time(),
+                "url": "https://rr1.googlevideo.com/video",
+                "http_headers": {"User-Agent": "test"},
+                "filename": "video.mp4",
+                "slot_reserved": True,
+            }
+
+        try:
+            with patch("app.requests.get", return_value=upstream) as get_upstream:
+                response = self.client.get(f"/api/direct-download/{stream_id}")
+
+            self.assertEqual(response.status_code, 206)
+            self.assertEqual(response.data, b"video")
+            self.assertIn("attachment", response.headers["Content-Disposition"])
+            self.assertEqual(upstream.chunk_size, app.DOWNLOAD_STREAM_BUFFER_SIZE)
+            self.assertTrue(upstream.closed)
+            self.assertEqual(get_upstream.call_args.kwargs["allow_redirects"], False)
+            self.assertTrue(app.DOWNLOAD_SLOTS.acquire(blocking=False))
+            app.DOWNLOAD_SLOTS.release()
+        finally:
+            if app.DOWNLOAD_SLOTS.acquire(blocking=False):
+                app.DOWNLOAD_SLOTS.release()
+
+    def test_direct_download_falls_back_when_upstream_request_fails(self):
+        stream_id = "direct-stream-fallback-test"
+        stream = {
+            "created_at": time.time(),
+            "url": "https://rr1.googlevideo.com/video",
+            "http_headers": {},
+            "filename": "video.mp4",
+            "quality": "480p",
+            "fast": False,
+            "source_url": "https://youtu.be/example",
+            "slot_reserved": True,
+        }
+        self.assertTrue(app.DOWNLOAD_SLOTS.acquire(blocking=False))
+        with app.direct_streams_lock:
+            app.direct_streams[stream_id] = stream
+
+        try:
+            with (
+                patch("app.requests.get", side_effect=app.requests.ConnectionError("network down")),
+                patch("app._fallback_direct_stream", return_value=app.Response("fallback")) as fallback,
+            ):
+                response = self.client.get(f"/api/direct-download/{stream_id}")
+
+            self.assertEqual(response.get_data(as_text=True), "fallback")
+            fallback.assert_called_once_with(stream)
+        finally:
+            app.DOWNLOAD_SLOTS.release()
 
     def test_info_uses_render_cookie_file_when_available(self):
         options_seen = {}

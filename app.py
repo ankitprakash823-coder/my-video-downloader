@@ -15,8 +15,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import imageio_ffmpeg
+import requests
 import yt_dlp
-from flask import Flask, jsonify, render_template, request, send_file
+from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
 from werkzeug.exceptions import BadRequest
 from werkzeug.utils import secure_filename
 from werkzeug.wsgi import wrap_file
@@ -35,6 +36,7 @@ JOB_TTL_SECONDS = 60 * 60
 INFO_CACHE_TTL_SECONDS = 5 * 60
 INFO_CACHE_MAX_ENTRIES = 64
 DOWNLOAD_STREAM_BUFFER_SIZE = 1024 * 1024
+DIRECT_STREAM_TTL_SECONDS = 10 * 60
 DOWNLOAD_SLOTS = threading.BoundedSemaphore(1)
 jobs: dict[str, dict] = {}
 jobs_lock = threading.Lock()
@@ -42,6 +44,8 @@ info_jobs: dict[str, dict] = {}
 info_jobs_lock = threading.Lock()
 INFO_CACHE: dict[str, tuple[float, dict]] = {}
 info_cache_lock = threading.Lock()
+direct_streams: dict[str, dict] = {}
+direct_streams_lock = threading.Lock()
 
 QUALITY_PRESETS = (
     ("2160p", 2160, "4K"),
@@ -76,6 +80,16 @@ def _cleanup_expired_jobs() -> None:
         ]
         for job_id in expired_info_jobs:
             info_jobs.pop(job_id)
+    with direct_streams_lock:
+        expired_streams = [
+            stream_id
+            for stream_id, stream in direct_streams.items()
+            if now - stream["created_at"] > DIRECT_STREAM_TTL_SECONDS
+        ]
+        for stream_id in expired_streams:
+            stream = direct_streams.pop(stream_id)
+            if stream.get("slot_reserved"):
+                DOWNLOAD_SLOTS.release()
 
 
 def _validated_url(value: object) -> str:
@@ -305,6 +319,87 @@ def _cache_video_info(url: str, info: dict) -> None:
             oldest_url = min(INFO_CACHE, key=lambda key: INFO_CACHE[key][0])
             INFO_CACHE.pop(oldest_url, None)
         INFO_CACHE[url] = (now, deepcopy(info))
+
+
+def _select_direct_mp4(info: dict, max_height: int) -> dict | None:
+    if _platform_name(info) != "YouTube":
+        return None
+
+    candidates = [
+        item
+        for item in info.get("formats") or []
+        if item.get("ext") == "mp4"
+        and item.get("vcodec") not in (None, "none")
+        and item.get("acodec") not in (None, "none")
+        and isinstance(item.get("height"), (int, float))
+        and item["height"] <= max_height
+        and isinstance(item.get("url"), str)
+        and item["url"].startswith("https://")
+        and _is_google_video_url(item["url"])
+    ]
+    return max(
+        candidates,
+        key=lambda item: (item.get("height") or 0, item.get("tbr") or 0),
+        default=None,
+    )
+
+
+def _is_google_video_url(url: str) -> bool:
+    parsed = urlparse(url)
+    hostname = (parsed.hostname or "").lower()
+    return parsed.scheme == "https" and (
+        hostname == "googlevideo.com" or hostname.endswith(".googlevideo.com")
+    )
+
+
+def _probe_direct_stream(format_info: dict) -> bool:
+    url = format_info.get("url")
+    if not isinstance(url, str) or not _is_google_video_url(url):
+        return False
+    headers = dict(format_info.get("http_headers") or {})
+    headers["Range"] = "bytes=0-0"
+    try:
+        upstream = requests.get(
+            url,
+            headers=headers,
+            stream=True,
+            timeout=(3, 8),
+            allow_redirects=False,
+        )
+    except requests.RequestException as error:
+        app.logger.warning("Direct stream preflight failed (%s)", type(error).__name__)
+        return False
+    try:
+        return upstream.status_code in (200, 206)
+    finally:
+        upstream.close()
+
+
+def _register_direct_stream(
+    url: str,
+    quality: str,
+    fast: bool,
+    info: dict,
+    format_info: dict,
+) -> tuple[str, str] | None:
+    if not DOWNLOAD_SLOTS.acquire(blocking=False):
+        return None
+
+    title = str(info.get("title") or "video")
+    filename = secure_filename(f"{title}.mp4") or "video.mp4"
+    stream_id = secrets.token_urlsafe(24)
+    with direct_streams_lock:
+        direct_streams[stream_id] = {
+            "created_at": time.time(),
+            "url": format_info["url"],
+            "http_headers": dict(format_info.get("http_headers") or {}),
+            "filename": filename,
+            "quality": quality,
+            "fast": fast,
+            "source_url": url,
+            "slot_reserved": True,
+        }
+    return stream_id, filename
 
 
 def _get_ffmpeg_path() -> str:
@@ -651,6 +746,28 @@ def start_download():
     fast = payload.get("fast") is True
     if fast and quality == "mp3":
         return jsonify(error="Fast download is available for MP4 video only."), 400
+
+    if quality in {"480p", "720p"} or fast:
+        max_height = 480 if fast else int(quality.removesuffix("p"))
+        cached_info = _get_cached_video_info(url)
+        if cached_info:
+            format_info = _select_direct_mp4(cached_info, max_height)
+            if format_info and _probe_direct_stream(format_info):
+                registered_stream = _register_direct_stream(
+                    url,
+                    quality,
+                    fast,
+                    cached_info,
+                    format_info,
+                )
+                if registered_stream:
+                    stream_id, filename = registered_stream
+                    return jsonify(
+                        mode="direct",
+                        url=f"/api/direct-download/{stream_id}",
+                        filename=filename,
+                    )
+
     ffmpeg_path = _get_ffmpeg_path()
     if not ffmpeg_path:
         return jsonify(error="FFmpeg is required. Install it, then restart the app."), 503
@@ -692,6 +809,129 @@ def start_download():
         app.logger.exception("Could not start download worker")
         return jsonify(error="The download couldn’t be started. Please try again."), 500
     return jsonify(id=job_id), 202
+
+
+def _fallback_direct_stream(stream: dict):
+    ffmpeg_path = _get_ffmpeg_path()
+    if not ffmpeg_path:
+        DOWNLOAD_SLOTS.release()
+        return jsonify(error="FFmpeg is required for the fallback download."), 503
+
+    try:
+        directory = tempfile.mkdtemp(prefix="stillframe-download-")
+    except OSError:
+        DOWNLOAD_SLOTS.release()
+        app.logger.exception("Could not create fallback download folder")
+        return jsonify(error="The direct stream failed and a fallback download couldn’t be prepared."), 500
+
+    job_id = secrets.token_urlsafe(18)
+    job = {
+        "status": "queued",
+        "progress": 0,
+        "created_at": time.time(),
+        "directory": directory,
+        "cancel_event": threading.Event(),
+        "filepath": None,
+        "filename": None,
+        "error": None,
+    }
+    with jobs_lock:
+        jobs[job_id] = job
+
+    _run_download(
+        job_id,
+        stream["source_url"],
+        stream["quality"],
+        stream["fast"],
+        ffmpeg_path,
+    )
+    with jobs_lock:
+        completed = jobs.get(job_id, {}).get("status") == "completed"
+        error = jobs.get(job_id, {}).get("error")
+    if not completed:
+        _remove_job_directory(job)
+        return jsonify(error=error or "The fallback download could not be completed."), 502
+    return download_file(job_id)
+
+
+@app.get("/api/direct-download/<stream_id>")
+def direct_download(stream_id: str):
+    _cleanup_expired_jobs()
+    with direct_streams_lock:
+        stream = direct_streams.pop(stream_id, None)
+    if not stream:
+        return jsonify(error="This direct download expired. Please start it again."), 404
+
+    headers = dict(stream["http_headers"])
+    headers["Accept-Encoding"] = "identity"
+    range_header = request.headers.get("Range")
+    if range_header:
+        headers["Range"] = range_header
+    try:
+        upstream = requests.get(
+            stream["url"],
+            headers=headers,
+            stream=True,
+            timeout=(10, 60),
+            allow_redirects=False,
+        )
+    except requests.RequestException as error:
+        app.logger.warning("Direct stream failed before response (%s); using yt-dlp fallback", type(error).__name__)
+        return _fallback_direct_stream(stream)
+
+    if upstream.status_code not in (200, 206):
+        app.logger.warning(
+            "Direct stream returned HTTP %s; using yt-dlp fallback",
+            upstream.status_code,
+        )
+        upstream.close()
+        return _fallback_direct_stream(stream)
+
+    chunks = upstream.iter_content(chunk_size=DOWNLOAD_STREAM_BUFFER_SIZE)
+    try:
+        first_chunk = next(chunks, None)
+    except requests.RequestException as error:
+        app.logger.warning("Direct stream stalled before first chunk (%s); using yt-dlp fallback", type(error).__name__)
+        upstream.close()
+        return _fallback_direct_stream(stream)
+
+    response_headers = {
+        "Content-Disposition": f'attachment; filename="{stream["filename"]}"',
+        "Accept-Ranges": upstream.headers.get("Accept-Ranges", "bytes"),
+        "X-Content-Type-Options": "nosniff",
+    }
+    for header in ("Content-Length", "Content-Range"):
+        if header in upstream.headers:
+            response_headers[header] = upstream.headers[header]
+
+    stream_closed = False
+
+    def close_stream():
+        nonlocal stream_closed
+        if not stream_closed:
+            stream_closed = True
+            upstream.close()
+            DOWNLOAD_SLOTS.release()
+
+    def proxy_chunks():
+        try:
+            if first_chunk:
+                yield first_chunk
+            yield from chunks
+        except requests.RequestException as error:
+            app.logger.warning("Direct stream ended early (%s)", type(error).__name__)
+        finally:
+            close_stream()
+
+    response = Response(
+        stream_with_context(proxy_chunks()),
+        status=upstream.status_code,
+        headers=response_headers,
+        content_type=upstream.headers.get("Content-Type", "video/mp4"),
+        direct_passthrough=True,
+    )
+    response.call_on_close(close_stream)
+    return response
 
 
 @app.post("/api/download/<job_id>/cancel")

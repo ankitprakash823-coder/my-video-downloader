@@ -399,18 +399,43 @@ async function startDownload(fast = false) {
   setFormatControlsDisabled(true);
   downloadButton.disabled = true;
   fastDownloadButton.disabled = true;
-  progress.hidden = false;
-  updateDownloadProgress(
-    progress,
-    0,
-    fast ? "Starting fast download…" : `Starting ${format.toUpperCase()} download…`,
-  );
+  const mayUseDirectStream = format === "mp4"
+    && (fast || quality === "480p" || quality === "720p");
+  progress.hidden = mayUseDirectStream;
+  if (!mayUseDirectStream) {
+    updateDownloadProgress(
+      progress,
+      0,
+      fast ? "Starting fast download…" : `Starting ${format.toUpperCase()} download…`,
+    );
+  }
   try {
-    const { id } = await postJson("/api/download", {
+    const result = await postJson("/api/download", {
       url: input.value.trim(),
       quality,
       fast,
     });
+    if (result.mode === "direct") {
+      downloadRunning = false;
+      activeJobId = null;
+      setFormatControlsDisabled(false);
+      downloadButton.disabled = false;
+      fastDownloadButton.disabled = false;
+      cancelButton.hidden = true;
+      progress.hidden = true;
+      saveToHistory(videoInfo.title, videoInfo.platform, historyLabel);
+      showToast("Direct download is starting. Check your browser downloads.");
+      window.location.assign(result.url);
+      return;
+    }
+
+    const { id } = result;
+    progress.hidden = false;
+    updateDownloadProgress(
+      progress,
+      0,
+      fast ? "Starting fast download…" : `Starting ${format.toUpperCase()} download…`,
+    );
     activeJobId = id;
     cancelButton.hidden = false;
     await watchDownload(id, progress, downloadButton, fastDownloadButton, cancelButton, fast, format, mediaLabel, historyLabel);
