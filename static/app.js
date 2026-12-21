@@ -1,5 +1,15 @@
 "use strict";
 
+const navigationEntry = performance.getEntriesByType("navigation")[0];
+if (navigationEntry?.type === "reload") {
+  window.addEventListener("pageshow", () => {
+    const root = document.documentElement;
+    root.style.scrollBehavior = "auto";
+    window.scrollTo(0, 0);
+    requestAnimationFrame(() => root.style.removeProperty("scroll-behavior"));
+  }, { once: true });
+}
+
 const form = document.querySelector("#url-form");
 const input = document.querySelector("#video-url");
 const pasteButton = document.querySelector("#paste-button");
