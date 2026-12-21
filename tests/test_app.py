@@ -15,6 +15,8 @@ class StillframeApiTests(unittest.TestCase):
     def setUp(self):
         app.app.config.update(TESTING=True)
         self.client = app.app.test_client()
+        with app.info_cache_lock:
+            app.INFO_CACHE.clear()
 
     def wait_for_info_result(self, job_id):
         deadline = time.monotonic() + 2
@@ -106,6 +108,50 @@ class StillframeApiTests(unittest.TestCase):
         self.assertTrue(qualities["720p"]["available"])
         self.assertTrue(qualities["480p"]["available"])
         self.assertEqual(qualities["mp3"]["format"], "MP3 · 192 kbps")
+
+    def test_extract_video_info_caches_results_for_five_minutes(self):
+        extractor_calls = []
+
+        class FakeExtractor:
+            def __init__(self, _options):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def extract_info(self, _url, download=False):
+                extractor_calls.append(_url)
+                return {
+                    "title": "Cached video",
+                    "formats": [
+                        {"height": 720, "vcodec": "avc1", "acodec": "mp4a"},
+                    ],
+                }
+
+        with (
+            patch("app.os.path.exists", return_value=False),
+            patch("app.shutil.which", return_value=None),
+            patch("app.yt_dlp.YoutubeDL", FakeExtractor),
+            patch("app.time.monotonic", return_value=100),
+        ):
+            first = app._extract_video_info("https://youtu.be/cache-test")
+            second = app._extract_video_info("https://youtu.be/cache-test")
+
+        self.assertEqual(len(extractor_calls), 1)
+        self.assertEqual(first["title"], second["title"])
+
+        with (
+            patch("app.os.path.exists", return_value=False),
+            patch("app.shutil.which", return_value=None),
+            patch("app.yt_dlp.YoutubeDL", FakeExtractor),
+            patch("app.time.monotonic", return_value=401),
+        ):
+            app._extract_video_info("https://youtu.be/cache-test")
+
+        self.assertEqual(len(extractor_calls), 2)
 
     def test_info_returns_immediately_while_extraction_runs_in_background(self):
         extraction_started = threading.Event()
@@ -467,9 +513,9 @@ class StillframeApiTests(unittest.TestCase):
             )
             self.assertEqual(options_seen["js_runtimes"], {"node": {"path": "/usr/bin/node"}})
             self.assertEqual(options_seen["remote_components"], ["ejs:github"])
-            self.assertEqual(options_seen["buffersize"], 1024 * 64)
-            self.assertEqual(options_seen["http_chunk_size"], 1048576)
-            self.assertEqual(options_seen["concurrent_fragment_downloads"], 8)
+            self.assertEqual(options_seen["buffersize"], 1024 * 256)
+            self.assertEqual(options_seen["http_chunk_size"], 10485760)
+            self.assertEqual(options_seen["concurrent_fragment_downloads"], 16)
             self.assertEqual(options_seen["retries"], 3)
             with app.jobs_lock:
                 self.assertEqual(app.jobs[job_id]["status"], "completed")
@@ -681,7 +727,7 @@ class StillframeApiTests(unittest.TestCase):
                 options_seen["format"],
                 "best[height<=480][ext=mp4]/bestvideo[height<=480]+bestaudio/best[height<=480]/best",
             )
-            self.assertEqual(options_seen["concurrent_fragment_downloads"], 8)
+            self.assertEqual(options_seen["concurrent_fragment_downloads"], 16)
             self.assertEqual(options_seen["retries"], 3)
         finally:
             shutil.rmtree(directory, ignore_errors=True)
@@ -740,11 +786,18 @@ class StillframeApiTests(unittest.TestCase):
             }
 
         try:
-            with patch("app._remove_job_directory", wraps=app._remove_job_directory) as cleanup:
+            with (
+                patch("app._remove_job_directory", wraps=app._remove_job_directory) as cleanup,
+                patch("app.wrap_file", wraps=app.wrap_file) as wrap_stream,
+            ):
                 response = self.client.get(f"/api/download/{job_id}/file")
                 self.assertEqual(response.status_code, 200)
                 self.assertIn("attachment", response.headers["Content-Disposition"])
                 self.assertIn(filepath.name, response.headers["Content-Disposition"])
+                self.assertEqual(
+                    wrap_stream.call_args.kwargs["buffer_size"],
+                    app.DOWNLOAD_STREAM_BUFFER_SIZE,
+                )
                 response.close()
                 cleanup.assert_called_once()
             self.assertFalse(Path(directory).exists())

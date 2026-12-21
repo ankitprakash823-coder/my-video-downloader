@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import threading
 import time
+from copy import deepcopy
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -18,6 +19,7 @@ import yt_dlp
 from flask import Flask, jsonify, render_template, request, send_file
 from werkzeug.exceptions import BadRequest
 from werkzeug.utils import secure_filename
+from werkzeug.wsgi import wrap_file
 from yt_dlp.utils import DownloadError
 
 
@@ -30,11 +32,16 @@ app.config["MAX_CONTENT_LENGTH"] = 16 * 1024
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
 JOB_TTL_SECONDS = 60 * 60
+INFO_CACHE_TTL_SECONDS = 5 * 60
+INFO_CACHE_MAX_ENTRIES = 64
+DOWNLOAD_STREAM_BUFFER_SIZE = 1024 * 1024
 DOWNLOAD_SLOTS = threading.BoundedSemaphore(1)
 jobs: dict[str, dict] = {}
 jobs_lock = threading.Lock()
 info_jobs: dict[str, dict] = {}
 info_jobs_lock = threading.Lock()
+INFO_CACHE: dict[str, tuple[float, dict]] = {}
+info_cache_lock = threading.Lock()
 
 QUALITY_PRESETS = (
     ("2160p", 2160, "4K"),
@@ -273,11 +280,42 @@ def _extract_info_with_options(url: str, options: dict) -> dict:
         return extractor.extract_info(url, download=False)
 
 
+def _get_cached_video_info(url: str) -> dict | None:
+    now = time.monotonic()
+    with info_cache_lock:
+        expired = [
+            cached_url
+            for cached_url, (cached_at, _info) in INFO_CACHE.items()
+            if now - cached_at >= INFO_CACHE_TTL_SECONDS
+        ]
+        for cached_url in expired:
+            INFO_CACHE.pop(cached_url, None)
+
+        cached = INFO_CACHE.get(url)
+        return deepcopy(cached[1]) if cached else None
+
+
+def _cache_video_info(url: str, info: dict) -> None:
+    if not any(option["available"] for option in _quality_options(info)):
+        return
+
+    now = time.monotonic()
+    with info_cache_lock:
+        if url not in INFO_CACHE and len(INFO_CACHE) >= INFO_CACHE_MAX_ENTRIES:
+            oldest_url = min(INFO_CACHE, key=lambda key: INFO_CACHE[key][0])
+            INFO_CACHE.pop(oldest_url, None)
+        INFO_CACHE[url] = (now, deepcopy(info))
+
+
 def _get_ffmpeg_path() -> str:
     return shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
 
 
 def _extract_video_info(url: str) -> dict:
+    cached_info = _get_cached_video_info(url)
+    if cached_info is not None:
+        return cached_info
+
     options = {
         "quiet": True,
         "noplaylist": True,
@@ -287,7 +325,9 @@ def _extract_video_info(url: str) -> dict:
     _add_youtube_js_runtime_options(options)
     _add_cookiefile_option(options)
     if "cookiefile" not in options:
-        return _extract_info_with_options(url, options)
+        info = _extract_info_with_options(url, options)
+        _cache_video_info(url, info)
+        return info
 
     fallback_options = options.copy()
     fallback_options.pop("cookiefile")
@@ -297,13 +337,18 @@ def _extract_video_info(url: str) -> dict:
         if not _is_retryable_youtube_error(error):
             raise
         app.logger.warning("YouTube lookup failed with cookies; retrying metadata lookup without cookies")
-        return _extract_info_with_options(url, fallback_options)
+        info = _extract_info_with_options(url, fallback_options)
+        _cache_video_info(url, info)
+        return info
 
     if any(option["available"] for option in _quality_options(info)):
+        _cache_video_info(url, info)
         return info
 
     app.logger.warning("No playable YouTube formats with cookies; retrying metadata lookup without cookies")
-    return _extract_info_with_options(url, fallback_options)
+    info = _extract_info_with_options(url, fallback_options)
+    _cache_video_info(url, info)
+    return info
 
 
 def _download_with_options(url: str, options: dict) -> None:
@@ -434,9 +479,9 @@ def _run_download(
         "continuedl": True,
         "overwrites": True,
         "ffmpeg_location": ffmpeg_path,
-        "buffersize": 1024 * 64,
-        "http_chunk_size": 1048576,
-        "concurrent_fragment_downloads": 8,
+        "buffersize": 1024 * 256,
+        "http_chunk_size": 10485760,
+        "concurrent_fragment_downloads": 16,
         "retries": 3,
     }
     _add_youtube_js_runtime_options(ydl_options)
@@ -696,7 +741,15 @@ def download_file(job_id: str):
         filename = secure_filename(job.get("filename") or filepath.name) or "video"
 
     response = send_file(filepath, as_attachment=True, download_name=filename, conditional=False)
-    file_iterator = response.response
+    original_iterator = response.response
+    close_original = getattr(original_iterator, "close", None)
+    if close_original:
+        close_original()
+    file_iterator = wrap_file(
+        request.environ,
+        filepath.open("rb"),
+        buffer_size=DOWNLOAD_STREAM_BUFFER_SIZE,
+    )
 
     def cleanup_stream():
         try:
