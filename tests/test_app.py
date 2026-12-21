@@ -200,7 +200,11 @@ class StillframeApiTests(unittest.TestCase):
                 return False
 
             def extract_info(self, _url, download=False):
-                return {}
+                return {
+                    "formats": [
+                        {"height": 720, "vcodec": "avc1", "acodec": "mp4a"},
+                    ]
+                }
 
         with (
             patch("app.os.path.exists", side_effect=lambda path: path == "/etc/secrets/cookies.txt"),
@@ -212,7 +216,8 @@ class StillframeApiTests(unittest.TestCase):
 
         copyfile.assert_called_once_with("/etc/secrets/cookies.txt", "/tmp/cookies.txt")
         self.assertEqual(options_seen["cookiefile"], "/tmp/cookies.txt")
-        self.assertTrue(options_seen["ignore_no_formats_error"])
+        self.assertNotIn("ignore_no_formats_error", options_seen)
+        self.assertNotIn("no_warnings", options_seen)
         self.assertFalse(options_seen["extract_flat"])
         self.assertEqual(options_seen["js_runtimes"], {"node": {"path": "/usr/bin/node"}})
         self.assertEqual(options_seen["remote_components"], ["ejs:github"])
@@ -231,7 +236,11 @@ class StillframeApiTests(unittest.TestCase):
                 return False
 
             def extract_info(self, _url, download=False):
-                return {}
+                return {
+                    "formats": [
+                        {"height": 720, "vcodec": "avc1", "acodec": "mp4a"},
+                    ]
+                }
 
         with (
             patch("app.os.path.exists", return_value=True),
@@ -242,6 +251,42 @@ class StillframeApiTests(unittest.TestCase):
 
         copyfile.assert_not_called()
         self.assertEqual(options_seen["cookiefile"], "/tmp/cookies.txt")
+
+    def test_info_retries_without_cookies_when_cookie_session_has_no_streams(self):
+        extractor_options = []
+
+        class FakeExtractor:
+            def __init__(self, options):
+                self.options = options.copy()
+                extractor_options.append(self.options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def extract_info(self, _url, download=False):
+                if "cookiefile" in self.options:
+                    return {"formats": [{"vcodec": "none", "acodec": "none"}]}
+                return {
+                    "formats": [
+                        {"height": 720, "vcodec": "avc1", "acodec": "mp4a"},
+                    ]
+                }
+
+        with (
+            patch("app.os.path.exists", side_effect=lambda path: path == "/etc/secrets/cookies.txt"),
+            patch("app.shutil.copyfile"),
+            patch("app.shutil.which", return_value=None),
+            patch("app.yt_dlp.YoutubeDL", FakeExtractor),
+        ):
+            info = app._extract_video_info("https://youtu.be/example")
+
+        self.assertEqual(len(extractor_options), 2)
+        self.assertEqual(extractor_options[0]["cookiefile"], "/tmp/cookies.txt")
+        self.assertNotIn("cookiefile", extractor_options[1])
+        self.assertTrue(app._quality_options(info)[2]["available"])
 
     def test_info_works_without_render_cookie_file(self):
         options_seen = {}
@@ -482,6 +527,56 @@ class StillframeApiTests(unittest.TestCase):
             with app.jobs_lock:
                 self.assertEqual(app.jobs[job_id]["status"], "completed")
                 self.assertEqual(app.jobs[job_id]["filename"], "song.mp3")
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+            with app.jobs_lock:
+                app.jobs.pop(job_id, None)
+
+    def test_download_retries_without_cookies_after_format_selection_error(self):
+        job_id = "cookie-format-fallback-test"
+        directory = tempfile.mkdtemp(prefix="stillframe-cookie-fallback-test-")
+        cookie_options = []
+        with app.jobs_lock:
+            app.jobs[job_id] = {
+                "status": "queued",
+                "directory": directory,
+                "cancel_event": threading.Event(),
+            }
+
+        class FakeDownloader:
+            def __init__(self, options):
+                self.options = options.copy()
+                cookie_options.append("cookiefile" in self.options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def download(self, _urls):
+                if "cookiefile" in self.options:
+                    raise DownloadError("Requested format is not available")
+                (Path(directory) / "video.mp4").write_bytes(b"video")
+
+        try:
+            with (
+                patch("app.os.path.exists", side_effect=lambda path: path == "/etc/secrets/cookies.txt"),
+                patch("app.shutil.copyfile"),
+                patch("app.shutil.which", return_value=None),
+                patch("app.yt_dlp.YoutubeDL", FakeDownloader),
+                patch("app.DOWNLOAD_SLOTS.release"),
+            ):
+                app._run_download(
+                    job_id,
+                    "https://youtu.be/example",
+                    "480p",
+                    ffmpeg_path="test-ffmpeg",
+                )
+
+            self.assertEqual(cookie_options, [True, False])
+            with app.jobs_lock:
+                self.assertEqual(app.jobs[job_id]["status"], "completed")
         finally:
             shutil.rmtree(directory, ignore_errors=True)
             with app.jobs_lock:

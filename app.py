@@ -251,6 +251,23 @@ def _add_youtube_js_runtime_options(options: dict) -> None:
         options["remote_components"] = ["ejs:github"]
 
 
+def _is_no_formats_error(error: Exception) -> bool:
+    message = str(error).lower()
+    return any(
+        phrase in message
+        for phrase in (
+            "requested format is not available",
+            "no video formats found",
+            "no formats found",
+        )
+    )
+
+
+def _extract_info_with_options(url: str, options: dict) -> dict:
+    with yt_dlp.YoutubeDL(options) as extractor:
+        return extractor.extract_info(url, download=False)
+
+
 def _get_ffmpeg_path() -> str:
     return shutil.which("ffmpeg") or imageio_ffmpeg.get_ffmpeg_exe()
 
@@ -258,16 +275,52 @@ def _get_ffmpeg_path() -> str:
 def _extract_video_info(url: str) -> dict:
     options = {
         "quiet": True,
-        "no_warnings": True,
         "noplaylist": True,
         "skip_download": True,
-        "ignore_no_formats_error": True,
         "extract_flat": False,
     }
     _add_youtube_js_runtime_options(options)
     _add_cookiefile_option(options)
-    with yt_dlp.YoutubeDL(options) as extractor:
-        return extractor.extract_info(url, download=False)
+    if "cookiefile" not in options:
+        return _extract_info_with_options(url, options)
+
+    fallback_options = options.copy()
+    fallback_options.pop("cookiefile")
+    try:
+        info = _extract_info_with_options(url, options)
+    except DownloadError as error:
+        if not _is_no_formats_error(error):
+            raise
+        app.logger.warning("No YouTube formats with cookies; retrying metadata lookup without cookies")
+        return _extract_info_with_options(url, fallback_options)
+
+    if any(option["available"] for option in _quality_options(info)):
+        return info
+
+    app.logger.warning("No playable YouTube formats with cookies; retrying metadata lookup without cookies")
+    return _extract_info_with_options(url, fallback_options)
+
+
+def _download_with_options(url: str, options: dict) -> None:
+    with yt_dlp.YoutubeDL(options) as downloader:
+        downloader.download([url])
+
+
+def _download_with_cookie_fallback(url: str, options: dict, directory: str) -> None:
+    try:
+        _download_with_options(url, options)
+    except DownloadError as error:
+        if "cookiefile" not in options or not _is_no_formats_error(error):
+            raise
+
+        app.logger.warning("No YouTube download format with cookies; retrying without cookies")
+        for partial_file in Path(directory).iterdir():
+            if partial_file.is_file():
+                partial_file.unlink()
+
+        fallback_options = options.copy()
+        fallback_options.pop("cookiefile")
+        _download_with_options(url, fallback_options)
 
 
 def _serialize_video_info(info: dict) -> dict:
@@ -422,8 +475,7 @@ def _run_download(
         ydl_options["merge_output_format"] = "mp4"
 
     try:
-        with yt_dlp.YoutubeDL(ydl_options) as downloader:
-            downloader.download([url])
+        _download_with_cookie_fallback(url, ydl_options, directory)
         if cancel_event.is_set():
             raise DownloadCancelled()
         files = [path for path in Path(directory).iterdir() if path.is_file()]
