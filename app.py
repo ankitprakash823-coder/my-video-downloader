@@ -107,8 +107,9 @@ def _friendly_error(error: Exception) -> tuple[str, int]:
         )
     ):
         return (
-            "YouTube didn’t provide playable streams to the server. It may be limiting automated requests; "
-            "try again later or use a different public video.",
+            "YouTube blocked this Render request with a bot check (HTTP 429). Refresh the YouTube cookies "
+            "secret in Render using a recent Netscape-format export from a browser signed in to YouTube, "
+            "then redeploy. If it still fails, YouTube may be blocking Render’s server IP.",
             422,
         )
     if any(term in message for term in ("private video", "sign in", "login required", "age-restricted")):
@@ -264,17 +265,7 @@ def _is_no_formats_error(error: Exception) -> bool:
 
 
 def _is_retryable_youtube_error(error: Exception) -> bool:
-    message = str(error).lower()
-    return _is_no_formats_error(error) or any(
-        phrase in message
-        for phrase in (
-            "confirm you're not a bot",
-            "confirm you’re not a bot",
-            "javascript challenge",
-            "challenge solving failed",
-            "unable to extract player response",
-        )
-    )
+    return _is_no_formats_error(error)
 
 
 def _extract_info_with_options(url: str, options: dict) -> dict:

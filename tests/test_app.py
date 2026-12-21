@@ -52,7 +52,7 @@ class StillframeApiTests(unittest.TestCase):
             ),
             (
                 DownloadError("Sign in to confirm you're not a bot"),
-                "didn’t provide playable streams",
+                "Refresh the YouTube cookies secret in Render",
                 422,
             ),
             (
@@ -288,7 +288,7 @@ class StillframeApiTests(unittest.TestCase):
         self.assertNotIn("cookiefile", extractor_options[1])
         self.assertTrue(app._quality_options(info)[2]["available"])
 
-    def test_info_retries_without_cookies_when_youtube_challenge_fails(self):
+    def test_info_does_not_retry_without_cookies_after_youtube_bot_check(self):
         extractor_options = []
 
         class FakeExtractor:
@@ -303,13 +303,7 @@ class StillframeApiTests(unittest.TestCase):
                 return False
 
             def extract_info(self, _url, download=False):
-                if "cookiefile" in self.options:
-                    raise DownloadError("Sign in to confirm you're not a bot")
-                return {
-                    "formats": [
-                        {"height": 720, "vcodec": "avc1", "acodec": "mp4a"},
-                    ]
-                }
+                raise DownloadError("Sign in to confirm you're not a bot")
 
         with (
             patch("app.os.path.exists", side_effect=lambda path: path == "/etc/secrets/cookies.txt"),
@@ -317,12 +311,11 @@ class StillframeApiTests(unittest.TestCase):
             patch("app.shutil.which", return_value=None),
             patch("app.yt_dlp.YoutubeDL", FakeExtractor),
         ):
-            info = app._extract_video_info("https://youtu.be/example")
+            with self.assertRaises(DownloadError):
+                app._extract_video_info("https://youtu.be/example")
 
-        self.assertEqual(len(extractor_options), 2)
+        self.assertEqual(len(extractor_options), 1)
         self.assertIn("cookiefile", extractor_options[0])
-        self.assertNotIn("cookiefile", extractor_options[1])
-        self.assertTrue(app._quality_options(info)[2]["available"])
 
     def test_info_works_without_render_cookie_file(self):
         options_seen = {}
